@@ -6,11 +6,12 @@ mod codex_rate;
 mod file_watcher;
 mod icon;
 mod notification;
+mod rate_state;
+mod single_instance;
 mod statusline;
 mod tray;
 mod updater;
 
-use std::fs;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -46,8 +47,17 @@ fn main() {
         return;
     }
 
-    // Single instance guard: kill any existing ccrw process
-    ensure_single_instance();
+    let _single_instance_guard = match single_instance::acquire() {
+        Ok(Some(guard)) => guard,
+        Ok(None) => {
+            eprintln!("[single-instance] another ccrw instance is already running");
+            return;
+        }
+        Err(err) => {
+            eprintln!("[single-instance] failed to acquire lock: {}", err);
+            return;
+        }
+    };
 
     // Create .app bundle in /Applications on first run
     app_bundle::ensure_app_bundle();
@@ -184,7 +194,9 @@ fn main() {
 
     // --- API poller (fetches real rate limit data) ---
     let api_poller = api_client::ApiPoller::new();
-    api_poller.poll(); // Initial fetch
+    if !refresh_statusline(&api_poller) {
+        api_poller.poll(); // Initial fetch
+    }
 
     // --- Initial data load ---
     let mut codex_cache = codex_rate::CodexRateCache::default();
@@ -226,16 +238,20 @@ fn main() {
 
     // --- Timer (30s tick for countdown updates) ---
     let proxy_timer = proxy.clone();
-    std::thread::spawn(move || loop {
-        std::thread::sleep(Duration::from_secs(30));
-        let _ = proxy_timer.send_event(AppEvent::TimerTick);
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(Duration::from_secs(30));
+            let _ = proxy_timer.send_event(AppEvent::TimerTick);
+        }
     });
 
     // --- Codex local data fallback refresh (fast, no network call) ---
     let proxy_codex_timer = proxy.clone();
-    std::thread::spawn(move || loop {
-        std::thread::sleep(CODEX_REFRESH_INTERVAL);
-        let _ = proxy_codex_timer.send_event(AppEvent::CodexRefreshTick);
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(CODEX_REFRESH_INTERVAL);
+            let _ = proxy_codex_timer.send_event(AppEvent::CodexRefreshTick);
+        }
     });
 
     // --- Update checker thread ---
@@ -267,6 +283,7 @@ fn main() {
 
         if pending_file_refresh.take_due(now) {
             codex_cache.invalidate();
+            refresh_statusline(&api_poller);
             api_poller.poll();
             let api_data = api_poller.get_data();
             let effective_pct = render_rate_state(&webview, &tray_app, &mut codex_cache, &api_data);
@@ -327,6 +344,7 @@ fn main() {
             }
 
             Event::UserEvent(AppEvent::TimerTick) => {
+                refresh_statusline(&api_poller);
                 api_poller.poll();
                 let api_data = api_poller.get_data();
                 render_rate_state(&webview, &tray_app, &mut codex_cache, &api_data);
@@ -380,6 +398,16 @@ fn main() {
     });
 }
 
+fn refresh_statusline(api_poller: &api_client::ApiPoller) -> bool {
+    if let Some(data) = statusline::read_rate_data() {
+        api_poller.set_statusline_data(data);
+        true
+    } else {
+        api_poller.clear_statusline();
+        false
+    }
+}
+
 fn render_rate_state(
     webview: &wry::WebView,
     tray_app: &tray::TrayApp,
@@ -387,38 +415,10 @@ fn render_rate_state(
     api_data: &api_client::ApiRateLimitData,
 ) -> u32 {
     let codex_data = codex_cache.load_latest();
-    let menu_bar = menu_bar_summary(api_data, codex_data.as_ref());
+    let menu_bar = rate_state::menu_bar_summary(api_data, codex_data.as_ref());
     tray_app.update_percent(menu_bar.percent);
     push_to_webview(webview, api_data, codex_data.as_ref(), &menu_bar);
     menu_bar.percent
-}
-
-fn menu_bar_summary(
-    api_data: &api_client::ApiRateLimitData,
-    codex_data: Option<&codex_rate::CodexRateLimitData>,
-) -> MenuBarSummary {
-    let claude_pct = api_data.five_hour_percent.unwrap_or(0);
-    let codex_pct = codex_data.and_then(|d| d.five_hour_percent).unwrap_or(0);
-    let has_claude = api_data.five_hour_percent.is_some() && !api_data.auth_missing;
-    let has_codex = codex_data.and_then(|d| d.five_hour_percent).is_some();
-
-    let (source, label, percent) = if has_codex && codex_pct > claude_pct {
-        ("codex", "Codex", codex_pct)
-    } else if has_claude && has_codex && claude_pct == codex_pct {
-        ("both", "Both", claude_pct)
-    } else if has_claude {
-        ("claude", "Claude Code", claude_pct)
-    } else if has_codex {
-        ("codex", "Codex", codex_pct)
-    } else {
-        ("none", "No data", 0)
-    };
-
-    MenuBarSummary {
-        percent,
-        source,
-        label,
-    }
 }
 
 #[derive(Debug)]
@@ -450,24 +450,17 @@ impl DebouncedRefresh {
 }
 
 #[derive(serde::Serialize)]
-struct MenuBarSummary {
-    percent: u32,
-    source: &'static str,
-    label: &'static str,
-}
-
-#[derive(serde::Serialize)]
 struct DashboardPayload<'a> {
     claude: &'a api_client::ApiRateLimitData,
     codex: Option<&'a codex_rate::CodexRateLimitData>,
-    menu_bar: &'a MenuBarSummary,
+    menu_bar: &'a rate_state::MenuBarSummary,
 }
 
 fn push_to_webview(
     webview: &wry::WebView,
     api_data: &api_client::ApiRateLimitData,
     codex_data: Option<&codex_rate::CodexRateLimitData>,
-    menu_bar: &MenuBarSummary,
+    menu_bar: &rate_state::MenuBarSummary,
 ) {
     let payload = DashboardPayload {
         claude: api_data,
@@ -485,53 +478,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn menu_bar_summary_prefers_codex_when_codex_is_higher() {
-        let api_data = api_data(Some(20), false);
-        let codex_data = codex_data(Some(42));
-
-        let summary = menu_bar_summary(&api_data, Some(&codex_data));
-
-        assert_eq!(summary.percent, 42);
-        assert_eq!(summary.source, "codex");
-        assert_eq!(summary.label, "Codex");
-    }
-
-    #[test]
-    fn menu_bar_summary_prefers_claude_when_claude_is_higher() {
-        let api_data = api_data(Some(70), false);
-        let codex_data = codex_data(Some(12));
-
-        let summary = menu_bar_summary(&api_data, Some(&codex_data));
-
-        assert_eq!(summary.percent, 70);
-        assert_eq!(summary.source, "claude");
-        assert_eq!(summary.label, "Claude Code");
-    }
-
-    #[test]
-    fn menu_bar_summary_marks_tied_sources_as_both() {
-        let api_data = api_data(Some(33), false);
-        let codex_data = codex_data(Some(33));
-
-        let summary = menu_bar_summary(&api_data, Some(&codex_data));
-
-        assert_eq!(summary.percent, 33);
-        assert_eq!(summary.source, "both");
-        assert_eq!(summary.label, "Both");
-    }
-
-    #[test]
-    fn menu_bar_summary_reports_no_data_when_sources_are_missing() {
-        let api_data = api_data(None, true);
-
-        let summary = menu_bar_summary(&api_data, None);
-
-        assert_eq!(summary.percent, 0);
-        assert_eq!(summary.source, "none");
-        assert_eq!(summary.label, "No data");
-    }
-
-    #[test]
     fn debounced_refresh_waits_for_quiet_period() {
         let mut debounce = DebouncedRefresh::new(Duration::from_millis(250));
         let start = Instant::now();
@@ -544,52 +490,4 @@ mod tests {
         assert!(debounce.take_due(start + Duration::from_millis(450)));
         assert!(!debounce.take_due(start + Duration::from_millis(451)));
     }
-
-    fn api_data(
-        five_hour_percent: Option<u32>,
-        auth_missing: bool,
-    ) -> api_client::ApiRateLimitData {
-        api_client::ApiRateLimitData {
-            five_hour_percent,
-            auth_missing,
-            ..Default::default()
-        }
-    }
-
-    fn codex_data(five_hour_percent: Option<u32>) -> codex_rate::CodexRateLimitData {
-        codex_rate::CodexRateLimitData {
-            five_hour_percent,
-            seven_day_percent: None,
-            five_hour_resets_at: None,
-            seven_day_resets_at: None,
-            plan_label: None,
-            is_live: true,
-            last_updated_at: None,
-        }
-    }
-}
-
-/// Kill any other running ccrw process so only one instance runs at a time.
-fn ensure_single_instance() {
-    let pid_file = dirs::cache_dir()
-        .unwrap_or_else(|| std::path::PathBuf::from("/tmp"))
-        .join("ccrw.pid");
-
-    let my_pid = std::process::id();
-
-    // Check for existing instance
-    if let Ok(content) = fs::read_to_string(&pid_file) {
-        if let Ok(old_pid) = content.trim().parse::<i32>() {
-            // Check if process is still alive
-            if unsafe { libc::kill(old_pid, 0) } == 0 {
-                // Kill the old instance gracefully
-                unsafe { libc::kill(old_pid, libc::SIGTERM) };
-                // Wait briefly for it to exit
-                std::thread::sleep(Duration::from_millis(500));
-            }
-        }
-    }
-
-    // Write our PID
-    let _ = fs::write(&pid_file, my_pid.to_string());
 }

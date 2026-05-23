@@ -12,6 +12,26 @@ const MANUAL_REFRESH_COOLDOWN: Duration = Duration::from_secs(30);
 /// Backoff durations for consecutive 429 errors: 15s, 30s, 60s, 120s, 300s
 const RATE_LIMIT_BACKOFFS: [u64; 5] = [15, 30, 60, 120, 300];
 
+#[derive(Debug, Clone, Copy)]
+struct BackoffPolicy {
+    steps: &'static [u64],
+}
+
+impl Default for BackoffPolicy {
+    fn default() -> Self {
+        Self {
+            steps: &RATE_LIMIT_BACKOFFS,
+        }
+    }
+}
+
+impl BackoffPolicy {
+    fn duration_for_retry_count(&self, retry_count: u32) -> Duration {
+        let idx = (retry_count as usize).min(self.steps.len().saturating_sub(1));
+        Duration::from_secs(self.steps[idx])
+    }
+}
+
 /// Rate limit data from the API.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct ApiRateLimitData {
@@ -60,6 +80,23 @@ struct ApiError {
     is_rate_limited: bool,
 }
 
+trait RateLimitHttpClient: Send + Sync {
+    fn usage(&self, credential: &AuthCredential) -> Result<ApiRateLimitData, ApiError>;
+    fn haiku_probe(&self, bearer_token: &str) -> Result<ApiRateLimitData, ApiError>;
+}
+
+struct UreqRateLimitHttpClient;
+
+impl RateLimitHttpClient for UreqRateLimitHttpClient {
+    fn usage(&self, credential: &AuthCredential) -> Result<ApiRateLimitData, ApiError> {
+        try_usage_api(credential)
+    }
+
+    fn haiku_probe(&self, bearer_token: &str) -> Result<ApiRateLimitData, ApiError> {
+        try_haiku_probe(bearer_token)
+    }
+}
+
 /// Shared state for API rate limit data with caching.
 pub struct ApiPoller {
     data: Arc<Mutex<ApiRateLimitData>>,
@@ -73,10 +110,29 @@ pub struct ApiPoller {
     statusline_fresh: Arc<Mutex<bool>>,
     /// Last manual refresh timestamp (for cooldown throttling)
     last_manual_refresh: Arc<Mutex<Option<Instant>>>,
+    credentials: Arc<dyn auth::CredentialProvider>,
+    http: Arc<dyn RateLimitHttpClient>,
+    backoff: BackoffPolicy,
 }
 
 impl ApiPoller {
     pub fn new() -> Self {
+        Self::new_with_credentials(Arc::new(auth::KeychainCredentialProvider))
+    }
+
+    pub fn new_with_credentials(credentials: Arc<dyn auth::CredentialProvider>) -> Self {
+        Self::new_with_dependencies(
+            credentials,
+            Arc::new(UreqRateLimitHttpClient),
+            BackoffPolicy::default(),
+        )
+    }
+
+    fn new_with_dependencies(
+        credentials: Arc<dyn auth::CredentialProvider>,
+        http: Arc<dyn RateLimitHttpClient>,
+        backoff: BackoffPolicy,
+    ) -> Self {
         Self {
             data: Arc::new(Mutex::new(ApiRateLimitData::default())),
             last_good: Arc::new(Mutex::new(None)),
@@ -85,6 +141,9 @@ impl ApiPoller {
             is_active: Arc::new(Mutex::new(false)),
             statusline_fresh: Arc::new(Mutex::new(false)),
             last_manual_refresh: Arc::new(Mutex::new(None)),
+            credentials,
+            http,
+            backoff,
         }
     }
 
@@ -185,7 +244,7 @@ impl ApiPoller {
             }
         }
 
-        let credential = match auth::get_credential() {
+        let credential = match self.credentials.get_credential() {
             Some(c) => c,
             None => {
                 let mut data = self.data.lock().unwrap();
@@ -199,13 +258,13 @@ impl ApiPoller {
 
         // Check if token is expired before making API calls
         if let AuthCredential::Bearer(_) = &credential {
-            if auth::is_token_expired() {
+            if self.credentials.is_token_expired() {
                 eprintln!("[api] Token expired, attempting refresh...");
-                match auth::refresh_token() {
+                match self.credentials.refresh_token() {
                     Ok(_) => {
                         eprintln!("[api] Token refreshed, retrying with new credential");
                         // Re-read credential after refresh
-                        if let Some(new_cred) = auth::get_credential() {
+                        if let Some(new_cred) = self.credentials.get_credential() {
                             self.try_fetch(&new_cred);
                             return;
                         }
@@ -241,20 +300,23 @@ impl ApiPoller {
 
     fn try_fetch(&self, credential: &AuthCredential) {
         // Try /api/oauth/usage first
-        match try_usage_api(credential) {
+        match self.http.usage(credential) {
             Ok(result) => {
                 self.store_success(result);
                 return;
             }
             Err(err) => {
-                eprintln!("[api] /api/oauth/usage failed: {} — {}", err.message, err.detail);
+                eprintln!(
+                    "[api] /api/oauth/usage failed: {} — {}",
+                    err.message, err.detail
+                );
 
                 if err.is_auth_error {
                     // Try refresh and retry once
                     if let AuthCredential::Bearer(_) = credential {
-                        if let Ok(_) = auth::refresh_token() {
-                            if let Some(new_cred) = auth::get_credential() {
-                                if let Ok(result) = try_usage_api(&new_cred) {
+                        if self.credentials.refresh_token().is_ok() {
+                            if let Some(new_cred) = self.credentials.get_credential() {
+                                if let Ok(result) = self.http.usage(&new_cred) {
                                     self.store_success(result);
                                     return;
                                 }
@@ -268,7 +330,9 @@ impl ApiPoller {
 
                     // First 429: try `claude auth status` to refresh session
                     if current_count == 0 {
-                        eprintln!("[api] 429 received, running `claude auth status` to refresh session...");
+                        eprintln!(
+                            "[api] 429 received, running `claude auth status` to refresh session..."
+                        );
                         let claude_bin = auth::find_claude_binary()
                             .unwrap_or_else(|| std::path::PathBuf::from("claude"));
                         let auth_ok = std::process::Command::new(&claude_bin)
@@ -281,8 +345,8 @@ impl ApiPoller {
                         if auth_ok {
                             eprintln!("[api] `claude auth status` succeeded, retrying API call...");
                             // Re-read credential and retry immediately
-                            if let Some(new_cred) = auth::get_credential() {
-                                if let Ok(result) = try_usage_api(&new_cred) {
+                            if let Some(new_cred) = self.credentials.get_credential() {
+                                if let Ok(result) = self.http.usage(&new_cred) {
                                     self.store_success(result);
                                     return;
                                 }
@@ -293,9 +357,9 @@ impl ApiPoller {
                         }
                     }
 
-                    let idx = (current_count as usize).min(RATE_LIMIT_BACKOFFS.len() - 1);
-                    let backoff = Duration::from_secs(RATE_LIMIT_BACKOFFS[idx]);
-                    let retry_at = chrono::Utc::now() + chrono::Duration::seconds(backoff.as_secs() as i64);
+                    let backoff = self.backoff.duration_for_retry_count(current_count);
+                    let retry_at =
+                        chrono::Utc::now() + chrono::Duration::seconds(backoff.as_secs() as i64);
                     let mut data = self.data.lock().unwrap();
                     data.is_live = false;
                     data.error_message = Some("Rate limited (429)".into());
@@ -312,7 +376,7 @@ impl ApiPoller {
 
         // Fallback: Haiku probe (Bearer token only)
         if let AuthCredential::Bearer(token) = credential {
-            match try_haiku_probe(token) {
+            match self.http.haiku_probe(token) {
                 Ok(result) => {
                     self.store_success(result);
                     return;
@@ -322,12 +386,12 @@ impl ApiPoller {
 
                     if err.is_auth_error {
                         // Last resort: try refresh
-                        match auth::refresh_token() {
+                        match self.credentials.refresh_token() {
                             Ok(_) => {
                                 if let Some(AuthCredential::Bearer(new_token)) =
-                                    auth::get_credential()
+                                    self.credentials.get_credential()
                                 {
-                                    if let Ok(result) = try_haiku_probe(&new_token) {
+                                    if let Ok(result) = self.http.haiku_probe(&new_token) {
                                         self.store_success(result);
                                         return;
                                     }
@@ -410,8 +474,14 @@ fn try_usage_api(credential: &AuthCredential) -> Result<ApiRateLimitData, ApiErr
     })?;
 
     Ok(ApiRateLimitData {
-        five_hour_percent: body.five_hour.as_ref().map(|w| w.utilization.round() as u32),
-        seven_day_percent: body.seven_day.as_ref().map(|w| w.utilization.round() as u32),
+        five_hour_percent: body
+            .five_hour
+            .as_ref()
+            .map(|w| w.utilization.round() as u32),
+        seven_day_percent: body
+            .seven_day
+            .as_ref()
+            .map(|w| w.utilization.round() as u32),
         five_hour_resets_at: body.five_hour.as_ref().and_then(|w| w.resets_at.clone()),
         seven_day_resets_at: body.seven_day.as_ref().and_then(|w| w.resets_at.clone()),
         is_live: true,
@@ -514,5 +584,101 @@ fn classify_ureq_error(err: &ureq::Error) -> (String, String, bool, bool) {
             let detail = format!("{}", err);
             ("Network error".to_string(), detail, false, false)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct FakeCredentials {
+        credential: Option<AuthCredential>,
+        expired: bool,
+    }
+
+    impl auth::CredentialProvider for FakeCredentials {
+        fn get_credential(&self) -> Option<AuthCredential> {
+            self.credential.clone()
+        }
+
+        fn is_token_expired(&self) -> bool {
+            self.expired
+        }
+
+        fn refresh_token(&self) -> Result<String, String> {
+            Ok("refreshed-token".to_string())
+        }
+    }
+
+    struct FakeHttp {
+        usage_calls: AtomicUsize,
+        data: ApiRateLimitData,
+    }
+
+    impl RateLimitHttpClient for FakeHttp {
+        fn usage(&self, _credential: &AuthCredential) -> Result<ApiRateLimitData, ApiError> {
+            self.usage_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(self.data.clone())
+        }
+
+        fn haiku_probe(&self, _bearer_token: &str) -> Result<ApiRateLimitData, ApiError> {
+            panic!("haiku probe should not be called when usage API succeeds");
+        }
+    }
+
+    #[test]
+    fn backoff_policy_caps_at_last_step() {
+        let policy = BackoffPolicy::default();
+        assert_eq!(policy.duration_for_retry_count(0), Duration::from_secs(15));
+        assert_eq!(policy.duration_for_retry_count(2), Duration::from_secs(60));
+        assert_eq!(
+            policy.duration_for_retry_count(99),
+            Duration::from_secs(300)
+        );
+    }
+
+    #[test]
+    fn poll_uses_injected_credentials_and_http_client() {
+        let credentials = Arc::new(FakeCredentials {
+            credential: Some(AuthCredential::Bearer("token".to_string())),
+            expired: false,
+        });
+        let http = Arc::new(FakeHttp {
+            usage_calls: AtomicUsize::new(0),
+            data: ApiRateLimitData {
+                five_hour_percent: Some(42),
+                is_live: true,
+                ..Default::default()
+            },
+        });
+        let poller =
+            ApiPoller::new_with_dependencies(credentials, http.clone(), BackoffPolicy::default());
+
+        poller.poll();
+
+        assert_eq!(http.usage_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(poller.get_data().five_hour_percent, Some(42));
+    }
+
+    #[test]
+    fn poll_sets_auth_missing_without_credentials() {
+        let credentials = Arc::new(FakeCredentials {
+            credential: None,
+            expired: false,
+        });
+        let http = Arc::new(FakeHttp {
+            usage_calls: AtomicUsize::new(0),
+            data: ApiRateLimitData::default(),
+        });
+        let poller =
+            ApiPoller::new_with_dependencies(credentials, http.clone(), BackoffPolicy::default());
+
+        poller.poll();
+
+        let data = poller.get_data();
+        assert_eq!(http.usage_calls.load(Ordering::SeqCst), 0);
+        assert!(data.auth_missing);
+        assert_eq!(data.error_message.as_deref(), Some("No credentials found"));
     }
 }

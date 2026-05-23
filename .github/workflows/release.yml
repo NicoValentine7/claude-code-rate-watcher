@@ -14,6 +14,19 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
+      - name: Verify hand-written release notes
+        run: |
+          NOTES="docs/release-notes/${GITHUB_REF_NAME}.md"
+          if [ ! -s "$NOTES" ]; then
+            echo "::error::Create hand-written release notes at ${NOTES} before pushing ${GITHUB_REF_NAME}."
+            exit 1
+          fi
+          if grep -qE -i '(token|secret|password|api[_-]?key|oauth).{0,20}[:=][[:space:]]*[A-Za-z0-9_./+=-]{16,}' "$NOTES"; then
+            echo "::error::Release notes appear to contain secret-like material."
+            exit 1
+          fi
+          echo "RELEASE_NOTES_PATH=${NOTES}" >> "$GITHUB_ENV"
+
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -31,6 +44,7 @@ jobs:
             target/aarch64-apple-darwin/release/ccrw \
             target/x86_64-apple-darwin/release/ccrw \
             -output ccrw
+          lipo -info ccrw
 
       - name: Package tarball
         run: |
@@ -49,7 +63,7 @@ jobs:
         with:
           files: |
             claude-code-rate-watcher-macos-universal.tar.gz
-          generate_release_notes: true
+          body_path: ${{ env.RELEASE_NOTES_PATH }}
 
       - name: Update Homebrew Formula
         env:
@@ -58,15 +72,28 @@ jobs:
           VERSION="${GITHUB_REF_NAME#v}"
           SHA256=$(shasum -a 256 claude-code-rate-watcher-macos-universal.tar.gz | awk '{print $1}')
 
-          git clone https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/NicoValentine7/homebrew-tap.git /tmp/homebrew-tap
+          git clone https://github.com/NicoValentine7/homebrew-tap.git /tmp/homebrew-tap
           cd /tmp/homebrew-tap
 
           sed -i '' "s|url \".*\"|url \"https://github.com/NicoValentine7/claude-code-rate-watcher/releases/download/v${VERSION}/claude-code-rate-watcher-macos-universal.tar.gz\"|" Formula/claude-code-rate-watcher.rb
           sed -i '' "s|sha256 \".*\"|sha256 \"${SHA256}\"|" Formula/claude-code-rate-watcher.rb
           sed -i '' "s|version \".*\"|version \"${VERSION}\"|" Formula/claude-code-rate-watcher.rb
 
+          ruby -c Formula/claude-code-rate-watcher.rb
+          grep -F "version \"${VERSION}\"" Formula/claude-code-rate-watcher.rb
+          grep -F "sha256 \"${SHA256}\"" Formula/claude-code-rate-watcher.rb
+          grep -F "releases/download/v${VERSION}/claude-code-rate-watcher-macos-universal.tar.gz" Formula/claude-code-rate-watcher.rb
+          brew audit --formula Formula/claude-code-rate-watcher.rb
+
+          if [ -n "${HOMEBREW_TAP_TOKEN}" ] && grep -R -q --fixed-strings "${HOMEBREW_TAP_TOKEN}" Formula/claude-code-rate-watcher.rb; then
+            echo "::error::Homebrew token was written into the formula."
+            exit 1
+          fi
+
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add Formula/claude-code-rate-watcher.rb
           git commit -m "feat: v${VERSION} に自動更新"
-          git push
+          AUTH_HEADER="$(printf 'x-access-token:%s' "${HOMEBREW_TAP_TOKEN}" | base64 | tr -d '\n')"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_HEADER}" \
+            push https://github.com/NicoValentine7/homebrew-tap.git HEAD:main

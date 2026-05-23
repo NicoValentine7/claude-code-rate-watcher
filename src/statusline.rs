@@ -40,7 +40,10 @@ pub fn read_rate_data() -> Option<ApiRateLimitData> {
             .unwrap_or_default()
             .as_secs();
         if now.saturating_sub(ts) > STALE_THRESHOLD.as_secs() {
-            eprintln!("[statusline] Data is stale ({}s old), falling back to API", now - ts);
+            eprintln!(
+                "[statusline] Data is stale ({}s old), falling back to API",
+                now - ts
+            );
             return None;
         }
     } else {
@@ -82,12 +85,7 @@ pub fn read_rate_data() -> Option<ApiRateLimitData> {
 fn is_file_fresh(path: &PathBuf) -> bool {
     std::fs::metadata(path)
         .and_then(|m| m.modified())
-        .map(|mtime| {
-            SystemTime::now()
-                .duration_since(mtime)
-                .unwrap_or_default()
-                < STALE_THRESHOLD
-        })
+        .map(|mtime| SystemTime::now().duration_since(mtime).unwrap_or_default() < STALE_THRESHOLD)
         .unwrap_or(false)
 }
 
@@ -132,6 +130,9 @@ try:
 except Exception:
     pass
 " 2>/dev/null
+if [ -n "${{CCRW_ORIGINAL_STATUSLINE:-}}" ]; then
+    printf "%s" "$input" | bash -lc "$CCRW_ORIGINAL_STATUSLINE"
+fi
 "#,
         data_path = data_path.display()
     );
@@ -151,7 +152,10 @@ except Exception:
     // Update ~/.claude/settings.json
     configure_settings(&script_path)?;
 
-    eprintln!("[statusline] Helper script installed at {}", script_path.display());
+    eprintln!(
+        "[statusline] Helper script installed at {}",
+        script_path.display()
+    );
     Ok(true)
 }
 
@@ -173,7 +177,8 @@ pub fn is_installed() -> bool {
     // Check if settings.json points to our script
     if let Ok(content) = std::fs::read_to_string(&settings_path) {
         if let Ok(settings) = serde_json::from_str::<serde_json::Value>(&content) {
-            if let Some(cmd) = settings.get("statusLine")
+            if let Some(cmd) = settings
+                .get("statusLine")
                 .and_then(|v| v.get("command"))
                 .and_then(|v| v.as_str())
             {
@@ -192,7 +197,7 @@ fn configure_settings(script_path: &PathBuf) -> Result<(), String> {
         .join(".claude")
         .join("settings.json");
 
-    let mut settings: serde_json::Value = if settings_path.exists() {
+    let settings: serde_json::Value = if settings_path.exists() {
         let content = std::fs::read_to_string(&settings_path)
             .map_err(|e| format!("Failed to read settings.json: {}", e))?;
         serde_json::from_str(&content)
@@ -201,23 +206,7 @@ fn configure_settings(script_path: &PathBuf) -> Result<(), String> {
         serde_json::json!({})
     };
 
-    // Save existing statusLine command for chaining (if it's not ours)
-    if let Some(existing) = settings.get("statusLine")
-        .and_then(|v| v.get("command"))
-        .and_then(|v| v.as_str())
-    {
-        if !existing.contains(HELPER_SCRIPT_FILENAME) {
-            eprintln!("[statusline] Existing statusLine command will be overridden: {}", existing);
-            // Store the original for potential restoration
-            settings["_ccrw_original_statusline"] = serde_json::Value::String(existing.to_string());
-        }
-    }
-
-    settings["statusLine"] = serde_json::json!({
-        "type": "command",
-        "command": script_path.to_string_lossy()
-    });
-
+    let settings = configured_settings(settings, script_path);
     let output = serde_json::to_string_pretty(&settings)
         .map_err(|e| format!("Failed to serialize settings: {}", e))?;
     std::fs::write(&settings_path, output)
@@ -226,3 +215,136 @@ fn configure_settings(script_path: &PathBuf) -> Result<(), String> {
     Ok(())
 }
 
+fn configured_settings(
+    mut settings: serde_json::Value,
+    script_path: &PathBuf,
+) -> serde_json::Value {
+    let existing_command = settings
+        .get("statusLine")
+        .and_then(|v| v.get("command"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+
+    let original_command = settings
+        .get("_ccrw_original_statusline")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .or_else(|| {
+            existing_command
+                .as_deref()
+                .and_then(extract_original_statusline)
+                .map(str::to_string)
+        })
+        .or_else(|| {
+            existing_command
+                .as_deref()
+                .filter(|cmd| !cmd.contains(HELPER_SCRIPT_FILENAME))
+                .map(str::to_string)
+        });
+
+    let command = if let Some(original) = &original_command {
+        settings["_ccrw_original_statusline"] = serde_json::Value::String(original.clone());
+        format!(
+            "CCRW_ORIGINAL_STATUSLINE={} {}",
+            shell_quote(original),
+            shell_quote(&script_path.to_string_lossy())
+        )
+    } else {
+        shell_quote(&script_path.to_string_lossy())
+    };
+
+    settings["statusLine"] = serde_json::json!({
+        "type": "command",
+        "command": command
+    });
+
+    settings
+}
+
+fn extract_original_statusline(command: &str) -> Option<&str> {
+    if !command.contains(HELPER_SCRIPT_FILENAME) {
+        return None;
+    }
+    let prefix = "CCRW_ORIGINAL_STATUSLINE='";
+    let start = command.find(prefix)? + prefix.len();
+    let rest = &command[start..];
+    let end = rest.find("' ")?;
+    Some(&rest[..end])
+}
+
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn configured_settings_preserves_existing_statusline_command() {
+        let script = PathBuf::from("/Users/nico/.claude/ccrw-statusline.sh");
+        let settings = serde_json::json!({
+            "statusLine": {
+                "type": "command",
+                "command": "node custom-statusline.js"
+            }
+        });
+
+        let configured = configured_settings(settings, &script);
+        assert_eq!(
+            configured["_ccrw_original_statusline"].as_str(),
+            Some("node custom-statusline.js")
+        );
+        let command = configured["statusLine"]["command"].as_str().unwrap();
+        assert!(command.contains("CCRW_ORIGINAL_STATUSLINE='node custom-statusline.js'"));
+        assert!(command.contains("/Users/nico/.claude/ccrw-statusline.sh"));
+    }
+
+    #[test]
+    fn configured_settings_is_idempotent_for_ccrw_command() {
+        let script = PathBuf::from("/Users/nico/.claude/ccrw-statusline.sh");
+        let once = configured_settings(
+            serde_json::json!({
+                "statusLine": {
+                    "type": "command",
+                    "command": "node custom-statusline.js"
+                }
+            }),
+            &script,
+        );
+        let twice = configured_settings(once.clone(), &script);
+
+        assert_eq!(once, twice);
+    }
+
+    #[test]
+    fn configured_settings_prefers_saved_original_command_on_reinstall() {
+        let script = PathBuf::from("/Users/nico/.claude/ccrw-statusline.sh");
+        let settings = serde_json::json!({
+            "_ccrw_original_statusline": "printf '%s' \"$input\"",
+            "statusLine": {
+                "type": "command",
+                "command": "CCRW_ORIGINAL_STATUSLINE='printf '\\''%s'\\'' \"$input\"' '/Users/nico/.claude/ccrw-statusline.sh'"
+            }
+        });
+
+        let configured = configured_settings(settings, &script);
+
+        assert_eq!(
+            configured["_ccrw_original_statusline"].as_str(),
+            Some("printf '%s' \"$input\"")
+        );
+    }
+
+    #[test]
+    fn configured_settings_does_not_create_original_when_none_exists() {
+        let script = PathBuf::from("/Users/nico/.claude/ccrw-statusline.sh");
+        let configured = configured_settings(serde_json::json!({}), &script);
+
+        assert!(configured.get("_ccrw_original_statusline").is_none());
+        assert_eq!(
+            configured["statusLine"]["command"].as_str(),
+            Some("'/Users/nico/.claude/ccrw-statusline.sh'")
+        );
+    }
+}

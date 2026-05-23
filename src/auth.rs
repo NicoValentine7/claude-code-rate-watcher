@@ -5,11 +5,34 @@ const OAUTH_TOKEN_URL: &str = "https://console.anthropic.com/v1/oauth/token";
 const OAUTH_CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
 
 /// Authentication credentials for Anthropic API.
+#[derive(Clone)]
 pub enum AuthCredential {
     /// Cookie-based auth (from cookie.claude keychain entry)
     Cookie(String),
     /// Bearer token auth (from Claude Code-credentials keychain entry)
     Bearer(String),
+}
+
+pub trait CredentialProvider: Send + Sync {
+    fn get_credential(&self) -> Option<AuthCredential>;
+    fn is_token_expired(&self) -> bool;
+    fn refresh_token(&self) -> Result<String, String>;
+}
+
+pub struct KeychainCredentialProvider;
+
+impl CredentialProvider for KeychainCredentialProvider {
+    fn get_credential(&self) -> Option<AuthCredential> {
+        get_credential()
+    }
+
+    fn is_token_expired(&self) -> bool {
+        is_token_expired()
+    }
+
+    fn refresh_token(&self) -> Result<String, String> {
+        refresh_token()
+    }
 }
 
 /// Try to obtain authentication credentials from macOS Keychain.
@@ -151,15 +174,17 @@ fn get_cookie_header() -> Option<String> {
 
     let raw = String::from_utf8(output.stdout).ok()?.trim().to_string();
     let parsed: serde_json::Value = serde_json::from_str(&raw).ok()?;
-    parsed
-        .get("cookieHeader")?
-        .as_str()
-        .map(|s| s.to_string())
+    parsed.get("cookieHeader")?.as_str().map(|s| s.to_string())
 }
 
 fn read_keychain_entry() -> Option<String> {
     let output = Command::new("security")
-        .args(["find-generic-password", "-s", "Claude Code-credentials", "-w"])
+        .args([
+            "find-generic-password",
+            "-s",
+            "Claude Code-credentials",
+            "-w",
+        ])
         .output()
         .ok()?;
 

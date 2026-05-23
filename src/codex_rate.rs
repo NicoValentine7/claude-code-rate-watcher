@@ -5,7 +5,6 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-const MAX_SESSION_FILES_TO_SCAN: usize = 50;
 const LIVE_THRESHOLD_MINUTES: i64 = 10;
 
 #[derive(Debug, Clone, Serialize)]
@@ -123,7 +122,6 @@ fn collect_candidate_session_files() -> Option<Vec<SessionFile>> {
     );
 
     files.sort_by(|a, b| b.modified.cmp(&a.modified));
-    files.truncate(MAX_SESSION_FILES_TO_SCAN);
 
     Some(files)
 }
@@ -418,6 +416,46 @@ mod tests {
         assert_eq!(reparsed.five_hour_percent, Some(30));
 
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn scans_beyond_former_fifty_file_limit() {
+        let root =
+            std::env::temp_dir().join(format!("ccrw-codex-many-files-test-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let future_reset = (Utc::now() + chrono::TimeDelta::hours(1)).timestamp();
+        let mut files = Vec::new();
+
+        for idx in 0..60 {
+            let path = root.join(format!("session-{idx}.jsonl"));
+            let timestamp = if idx == 59 {
+                "2026-05-20T10:59:00Z"
+            } else {
+                "2026-05-20T09:00:00Z"
+            };
+            let used = if idx == 59 { 88.0 } else { 5.0 };
+            let entry = serde_json::json!({
+                "timestamp": timestamp,
+                "payload": {
+                    "rate_limits": {
+                        "limit_id": "codex",
+                        "primary": {
+                            "used_percent": used,
+                            "window_minutes": 300,
+                            "resets_at": future_reset,
+                        },
+                    },
+                },
+            });
+            std::fs::write(&path, format!("{entry}\n")).unwrap();
+            files.push(session_file(&path));
+        }
+
+        let mut cache = CodexRateCache::default();
+        let data = cache.load_latest_from_session_files(files).unwrap();
+
+        assert_eq!(data.five_hour_percent, Some(88));
+        let _ = std::fs::remove_dir_all(root);
     }
 
     fn write_session_file(path: &Path, used_percent: f64, future_reset: i64, pad: bool) {
