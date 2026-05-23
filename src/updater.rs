@@ -176,11 +176,12 @@ fn download_tarball(url: &str) -> Result<Vec<u8>, String> {
 fn extract_binary(tarball: &[u8]) -> Result<PathBuf, String> {
     let decoder = GzDecoder::new(tarball);
     let mut archive = tar::Archive::new(decoder);
-    let tmp_dir =
-        std::env::temp_dir().join(format!("crw-update-{}", std::process::id()));
+    let tmp_dir = std::env::temp_dir().join(format!("crw-update-{}", std::process::id()));
     fs::create_dir_all(&tmp_dir).map_err(|e| e.to_string())?;
 
-    archive.unpack(&tmp_dir).map_err(|e| format!("extract failed: {}", e))?;
+    archive
+        .unpack(&tmp_dir)
+        .map_err(|e| format!("extract failed: {}", e))?;
 
     // Try new name first, then legacy name for backward compatibility
     let binary = tmp_dir.join("ccrw");

@@ -247,7 +247,10 @@ impl ApiPoller {
                 return;
             }
             Err(err) => {
-                eprintln!("[api] /api/oauth/usage failed: {} — {}", err.message, err.detail);
+                eprintln!(
+                    "[api] /api/oauth/usage failed: {} — {}",
+                    err.message, err.detail
+                );
 
                 if err.is_auth_error {
                     // Try refresh and retry once
@@ -268,7 +271,9 @@ impl ApiPoller {
 
                     // First 429: try `claude auth status` to refresh session
                     if current_count == 0 {
-                        eprintln!("[api] 429 received, running `claude auth status` to refresh session...");
+                        eprintln!(
+                            "[api] 429 received, running `claude auth status` to refresh session..."
+                        );
                         let claude_bin = auth::find_claude_binary()
                             .unwrap_or_else(|| std::path::PathBuf::from("claude"));
                         let auth_ok = std::process::Command::new(&claude_bin)
@@ -295,7 +300,8 @@ impl ApiPoller {
 
                     let idx = (current_count as usize).min(RATE_LIMIT_BACKOFFS.len() - 1);
                     let backoff = Duration::from_secs(RATE_LIMIT_BACKOFFS[idx]);
-                    let retry_at = chrono::Utc::now() + chrono::Duration::seconds(backoff.as_secs() as i64);
+                    let retry_at =
+                        chrono::Utc::now() + chrono::Duration::seconds(backoff.as_secs() as i64);
                     let mut data = self.data.lock().unwrap();
                     data.is_live = false;
                     data.error_message = Some("Rate limited (429)".into());
@@ -410,8 +416,14 @@ fn try_usage_api(credential: &AuthCredential) -> Result<ApiRateLimitData, ApiErr
     })?;
 
     Ok(ApiRateLimitData {
-        five_hour_percent: body.five_hour.as_ref().map(|w| w.utilization.round() as u32),
-        seven_day_percent: body.seven_day.as_ref().map(|w| w.utilization.round() as u32),
+        five_hour_percent: body
+            .five_hour
+            .as_ref()
+            .map(|w| w.utilization.round() as u32),
+        seven_day_percent: body
+            .seven_day
+            .as_ref()
+            .map(|w| w.utilization.round() as u32),
         five_hour_resets_at: body.five_hour.as_ref().and_then(|w| w.resets_at.clone()),
         seven_day_resets_at: body.seven_day.as_ref().and_then(|w| w.resets_at.clone()),
         is_live: true,

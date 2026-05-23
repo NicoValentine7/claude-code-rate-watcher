@@ -6,7 +6,8 @@ const LABEL: &str = "com.claude-code-rate-watcher";
 
 fn plist_path() -> PathBuf {
     let home = dirs::home_dir().expect("No home directory");
-    home.join("Library/LaunchAgents").join(format!("{}.plist", LABEL))
+    home.join("Library/LaunchAgents")
+        .join(format!("{}.plist", LABEL))
 }
 
 fn binary_path() -> String {

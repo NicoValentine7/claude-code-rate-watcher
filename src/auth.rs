@@ -151,15 +151,17 @@ fn get_cookie_header() -> Option<String> {
 
     let raw = String::from_utf8(output.stdout).ok()?.trim().to_string();
     let parsed: serde_json::Value = serde_json::from_str(&raw).ok()?;
-    parsed
-        .get("cookieHeader")?
-        .as_str()
-        .map(|s| s.to_string())
+    parsed.get("cookieHeader")?.as_str().map(|s| s.to_string())
 }
 
 fn read_keychain_entry() -> Option<String> {
     let output = Command::new("security")
-        .args(["find-generic-password", "-s", "Claude Code-credentials", "-w"])
+        .args([
+            "find-generic-password",
+            "-s",
+            "Claude Code-credentials",
+            "-w",
+        ])
         .output()
         .ok()?;
 

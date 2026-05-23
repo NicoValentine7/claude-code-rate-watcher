@@ -40,7 +40,10 @@ pub fn read_rate_data() -> Option<ApiRateLimitData> {
             .unwrap_or_default()
             .as_secs();
         if now.saturating_sub(ts) > STALE_THRESHOLD.as_secs() {
-            eprintln!("[statusline] Data is stale ({}s old), falling back to API", now - ts);
+            eprintln!(
+                "[statusline] Data is stale ({}s old), falling back to API",
+                now - ts
+            );
             return None;
         }
     } else {
@@ -82,12 +85,7 @@ pub fn read_rate_data() -> Option<ApiRateLimitData> {
 fn is_file_fresh(path: &PathBuf) -> bool {
     std::fs::metadata(path)
         .and_then(|m| m.modified())
-        .map(|mtime| {
-            SystemTime::now()
-                .duration_since(mtime)
-                .unwrap_or_default()
-                < STALE_THRESHOLD
-        })
+        .map(|mtime| SystemTime::now().duration_since(mtime).unwrap_or_default() < STALE_THRESHOLD)
         .unwrap_or(false)
 }
 
@@ -151,7 +149,10 @@ except Exception:
     // Update ~/.claude/settings.json
     configure_settings(&script_path)?;
 
-    eprintln!("[statusline] Helper script installed at {}", script_path.display());
+    eprintln!(
+        "[statusline] Helper script installed at {}",
+        script_path.display()
+    );
     Ok(true)
 }
 
@@ -173,7 +174,8 @@ pub fn is_installed() -> bool {
     // Check if settings.json points to our script
     if let Ok(content) = std::fs::read_to_string(&settings_path) {
         if let Ok(settings) = serde_json::from_str::<serde_json::Value>(&content) {
-            if let Some(cmd) = settings.get("statusLine")
+            if let Some(cmd) = settings
+                .get("statusLine")
                 .and_then(|v| v.get("command"))
                 .and_then(|v| v.as_str())
             {
@@ -202,12 +204,16 @@ fn configure_settings(script_path: &PathBuf) -> Result<(), String> {
     };
 
     // Save existing statusLine command for chaining (if it's not ours)
-    if let Some(existing) = settings.get("statusLine")
+    if let Some(existing) = settings
+        .get("statusLine")
         .and_then(|v| v.get("command"))
         .and_then(|v| v.as_str())
     {
         if !existing.contains(HELPER_SCRIPT_FILENAME) {
-            eprintln!("[statusline] Existing statusLine command will be overridden: {}", existing);
+            eprintln!(
+                "[statusline] Existing statusLine command will be overridden: {}",
+                existing
+            );
             // Store the original for potential restoration
             settings["_ccrw_original_statusline"] = serde_json::Value::String(existing.to_string());
         }
@@ -225,4 +231,3 @@ fn configure_settings(script_path: &PathBuf) -> Result<(), String> {
 
     Ok(())
 }
-
