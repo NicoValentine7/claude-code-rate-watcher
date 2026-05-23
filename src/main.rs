@@ -3,6 +3,7 @@ mod app_bundle;
 mod auth;
 mod autolaunch;
 mod codex_rate;
+mod config;
 mod file_watcher;
 mod icon;
 mod notification;
@@ -32,6 +33,7 @@ enum AppEvent {
     Resize(f64),
     AuthLoginFailed(String),
     ManualRefresh,
+    ToggleWindow(String),
 }
 
 const FILE_CHANGE_DEBOUNCE_INTERVAL: Duration = Duration::from_millis(250);
@@ -124,6 +126,10 @@ fn main() {
                 "toggle_launch_at_login" => {
                     let _ = autolaunch::toggle();
                 }
+                msg if msg.starts_with("toggle_window:") => {
+                    let key = msg["toggle_window:".len()..].to_string();
+                    let _ = proxy_ipc.send_event(AppEvent::ToggleWindow(key));
+                }
                 msg if msg.starts_with("resize:") => {
                     if let Ok(h) = msg[7..].parse::<f64>() {
                         let _ = proxy_ipc.send_event(AppEvent::Resize(h));
@@ -188,8 +194,9 @@ fn main() {
 
     // --- Initial data load ---
     let mut codex_cache = codex_rate::CodexRateCache::default();
+    let mut visible = config::load().visible;
     let api_data = api_poller.get_data();
-    render_rate_state(&webview, &tray_app, &mut codex_cache, &api_data);
+    render_rate_state(&webview, &tray_app, &mut codex_cache, &api_data, visible);
     // Set version in UI
     let _ = webview.evaluate_script(&format!("setVersion('{}')", env!("CARGO_PKG_VERSION")));
     // Enable auto-launch by default on first run
@@ -226,16 +233,20 @@ fn main() {
 
     // --- Timer (30s tick for countdown updates) ---
     let proxy_timer = proxy.clone();
-    std::thread::spawn(move || loop {
-        std::thread::sleep(Duration::from_secs(30));
-        let _ = proxy_timer.send_event(AppEvent::TimerTick);
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(Duration::from_secs(30));
+            let _ = proxy_timer.send_event(AppEvent::TimerTick);
+        }
     });
 
     // --- Codex local data fallback refresh (fast, no network call) ---
     let proxy_codex_timer = proxy.clone();
-    std::thread::spawn(move || loop {
-        std::thread::sleep(CODEX_REFRESH_INTERVAL);
-        let _ = proxy_codex_timer.send_event(AppEvent::CodexRefreshTick);
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(CODEX_REFRESH_INTERVAL);
+            let _ = proxy_codex_timer.send_event(AppEvent::CodexRefreshTick);
+        }
     });
 
     // --- Update checker thread ---
@@ -269,7 +280,8 @@ fn main() {
             codex_cache.invalidate();
             api_poller.poll();
             let api_data = api_poller.get_data();
-            let effective_pct = render_rate_state(&webview, &tray_app, &mut codex_cache, &api_data);
+            let effective_pct =
+                render_rate_state(&webview, &tray_app, &mut codex_cache, &api_data, visible);
             notifier.check_and_notify(effective_pct);
         }
 
@@ -293,7 +305,7 @@ fn main() {
                 // Force immediate refresh when opening popover
                 api_poller.poll();
                 let api_data = api_poller.get_data();
-                render_rate_state(&webview, &tray_app, &mut codex_cache, &api_data);
+                render_rate_state(&webview, &tray_app, &mut codex_cache, &api_data, visible);
             } else {
                 window.set_visible(false);
             }
@@ -315,7 +327,7 @@ fn main() {
                 if let Some(data) = statusline::read_rate_data() {
                     api_poller.set_statusline_data(data.clone());
                     let effective_pct =
-                        render_rate_state(&webview, &tray_app, &mut codex_cache, &data);
+                        render_rate_state(&webview, &tray_app, &mut codex_cache, &data, visible);
                     notifier.check_and_notify(effective_pct);
                 } else {
                     api_poller.clear_statusline();
@@ -329,13 +341,13 @@ fn main() {
             Event::UserEvent(AppEvent::TimerTick) => {
                 api_poller.poll();
                 let api_data = api_poller.get_data();
-                render_rate_state(&webview, &tray_app, &mut codex_cache, &api_data);
+                render_rate_state(&webview, &tray_app, &mut codex_cache, &api_data, visible);
             }
 
             Event::UserEvent(AppEvent::CodexRefreshTick) => {
                 let api_data = api_poller.get_data();
                 let effective_pct =
-                    render_rate_state(&webview, &tray_app, &mut codex_cache, &api_data);
+                    render_rate_state(&webview, &tray_app, &mut codex_cache, &api_data, visible);
                 notifier.check_and_notify(effective_pct);
             }
 
@@ -343,13 +355,22 @@ fn main() {
                 codex_cache.invalidate();
                 let api_called = api_poller.force_poll();
                 let api_data = api_poller.get_data();
-                render_rate_state(&webview, &tray_app, &mut codex_cache, &api_data);
+                render_rate_state(&webview, &tray_app, &mut codex_cache, &api_data, visible);
                 if api_called {
                     let _ = webview.evaluate_script("setRefreshResult(true)");
                 } else {
                     let remaining = api_poller.get_cooldown_remaining().unwrap_or(0);
                     let _ =
                         webview.evaluate_script(&format!("setRefreshResult(false, {})", remaining));
+                }
+            }
+
+            Event::UserEvent(AppEvent::ToggleWindow(ref key)) => {
+                if let Some(next) = visible.toggled(key) {
+                    visible = next;
+                    config::save(&config::Config { visible });
+                    let api_data = api_poller.get_data();
+                    render_rate_state(&webview, &tray_app, &mut codex_cache, &api_data, visible);
                 }
             }
 
@@ -385,39 +406,64 @@ fn render_rate_state(
     tray_app: &tray::TrayApp,
     codex_cache: &mut codex_rate::CodexRateCache,
     api_data: &api_client::ApiRateLimitData,
+    visible: config::VisibleWindows,
 ) -> u32 {
     let codex_data = codex_cache.load_latest();
-    let menu_bar = menu_bar_summary(api_data, codex_data.as_ref());
+    let menu_bar = menu_bar_summary(api_data, codex_data.as_ref(), visible);
     tray_app.update_percent(menu_bar.percent);
-    push_to_webview(webview, api_data, codex_data.as_ref(), &menu_bar);
+    push_to_webview(webview, api_data, codex_data.as_ref(), &menu_bar, visible);
     menu_bar.percent
 }
 
 fn menu_bar_summary(
     api_data: &api_client::ApiRateLimitData,
     codex_data: Option<&codex_rate::CodexRateLimitData>,
+    visible: config::VisibleWindows,
 ) -> MenuBarSummary {
-    let claude_pct = api_data.five_hour_percent.unwrap_or(0);
-    let codex_pct = codex_data.and_then(|d| d.five_hour_percent).unwrap_or(0);
-    let has_claude = api_data.five_hour_percent.is_some() && !api_data.auth_missing;
-    let has_codex = codex_data.and_then(|d| d.five_hour_percent).is_some();
+    let claude_ok = !api_data.auth_missing;
+    let candidates: [(bool, Option<u32>, &'static str, &'static str); 4] = [
+        (
+            visible.claude_5h && claude_ok,
+            api_data.five_hour_percent,
+            "Claude 5h",
+            "claude",
+        ),
+        (
+            visible.claude_week && claude_ok,
+            api_data.seven_day_percent,
+            "Claude Wk",
+            "claude",
+        ),
+        (
+            visible.codex_5h,
+            codex_data.and_then(|d| d.five_hour_percent),
+            "Codex 5h",
+            "codex",
+        ),
+        (
+            visible.codex_week,
+            codex_data.and_then(|d| d.seven_day_percent),
+            "Codex Wk",
+            "codex",
+        ),
+    ];
 
-    let (source, label, percent) = if has_codex && codex_pct > claude_pct {
-        ("codex", "Codex", codex_pct)
-    } else if has_claude && has_codex && claude_pct == codex_pct {
-        ("both", "Both", claude_pct)
-    } else if has_claude {
-        ("claude", "Claude Code", claude_pct)
-    } else if has_codex {
-        ("codex", "Codex", codex_pct)
-    } else {
-        ("none", "No data", 0)
-    };
+    let best = candidates
+        .into_iter()
+        .filter_map(|(on, pct, label, source)| pct.filter(|_| on).map(|p| (p, label, source)))
+        .max_by_key(|(p, _, _)| *p);
 
-    MenuBarSummary {
-        percent,
-        source,
-        label,
+    match best {
+        Some((percent, label, source)) => MenuBarSummary {
+            percent,
+            source,
+            label,
+        },
+        None => MenuBarSummary {
+            percent: 0,
+            source: "none",
+            label: "No data",
+        },
     }
 }
 
@@ -461,6 +507,7 @@ struct DashboardPayload<'a> {
     claude: &'a api_client::ApiRateLimitData,
     codex: Option<&'a codex_rate::CodexRateLimitData>,
     menu_bar: &'a MenuBarSummary,
+    visible: config::VisibleWindows,
 }
 
 fn push_to_webview(
@@ -468,11 +515,13 @@ fn push_to_webview(
     api_data: &api_client::ApiRateLimitData,
     codex_data: Option<&codex_rate::CodexRateLimitData>,
     menu_bar: &MenuBarSummary,
+    visible: config::VisibleWindows,
 ) {
     let payload = DashboardPayload {
         claude: api_data,
         codex: codex_data,
         menu_bar,
+        visible,
     };
 
     if let Ok(json) = serde_json::to_string(&payload) {
@@ -485,15 +534,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn menu_bar_summary_prefers_codex_when_codex_is_higher() {
+    fn menu_bar_summary_picks_highest_visible_window() {
         let api_data = api_data(Some(20), false);
         let codex_data = codex_data(Some(42));
 
-        let summary = menu_bar_summary(&api_data, Some(&codex_data));
+        let summary = menu_bar_summary(
+            &api_data,
+            Some(&codex_data),
+            config::VisibleWindows::default(),
+        );
 
         assert_eq!(summary.percent, 42);
         assert_eq!(summary.source, "codex");
-        assert_eq!(summary.label, "Codex");
+        assert_eq!(summary.label, "Codex 5h");
     }
 
     #[test]
@@ -501,34 +554,64 @@ mod tests {
         let api_data = api_data(Some(70), false);
         let codex_data = codex_data(Some(12));
 
-        let summary = menu_bar_summary(&api_data, Some(&codex_data));
+        let summary = menu_bar_summary(
+            &api_data,
+            Some(&codex_data),
+            config::VisibleWindows::default(),
+        );
 
         assert_eq!(summary.percent, 70);
         assert_eq!(summary.source, "claude");
-        assert_eq!(summary.label, "Claude Code");
-    }
-
-    #[test]
-    fn menu_bar_summary_marks_tied_sources_as_both() {
-        let api_data = api_data(Some(33), false);
-        let codex_data = codex_data(Some(33));
-
-        let summary = menu_bar_summary(&api_data, Some(&codex_data));
-
-        assert_eq!(summary.percent, 33);
-        assert_eq!(summary.source, "both");
-        assert_eq!(summary.label, "Both");
+        assert_eq!(summary.label, "Claude 5h");
     }
 
     #[test]
     fn menu_bar_summary_reports_no_data_when_sources_are_missing() {
         let api_data = api_data(None, true);
 
-        let summary = menu_bar_summary(&api_data, None);
+        let summary = menu_bar_summary(&api_data, None, config::VisibleWindows::default());
 
         assert_eq!(summary.percent, 0);
         assert_eq!(summary.source, "none");
         assert_eq!(summary.label, "No data");
+    }
+
+    #[test]
+    fn menu_bar_summary_skips_deselected_windows() {
+        // Codex 5h is higher, but only Claude windows are visible.
+        let api_data = api_data(Some(30), false);
+        let codex_data = codex_data(Some(90));
+        let visible = config::VisibleWindows {
+            claude_5h: true,
+            claude_week: true,
+            codex_5h: false,
+            codex_week: false,
+        };
+
+        let summary = menu_bar_summary(&api_data, Some(&codex_data), visible);
+
+        assert_eq!(summary.percent, 30);
+        assert_eq!(summary.source, "claude");
+        assert_eq!(summary.label, "Claude 5h");
+    }
+
+    #[test]
+    fn menu_bar_summary_can_select_only_weekly_window() {
+        // Claude 5h and Codex 5h are higher, but only Codex weekly is visible.
+        let api_data = api_data(Some(80), false);
+        let codex_data = codex_data_full(Some(10), Some(55));
+        let visible = config::VisibleWindows {
+            claude_5h: false,
+            claude_week: false,
+            codex_5h: false,
+            codex_week: true,
+        };
+
+        let summary = menu_bar_summary(&api_data, Some(&codex_data), visible);
+
+        assert_eq!(summary.percent, 55);
+        assert_eq!(summary.source, "codex");
+        assert_eq!(summary.label, "Codex Wk");
     }
 
     #[test]
@@ -557,9 +640,16 @@ mod tests {
     }
 
     fn codex_data(five_hour_percent: Option<u32>) -> codex_rate::CodexRateLimitData {
+        codex_data_full(five_hour_percent, None)
+    }
+
+    fn codex_data_full(
+        five_hour_percent: Option<u32>,
+        seven_day_percent: Option<u32>,
+    ) -> codex_rate::CodexRateLimitData {
         codex_rate::CodexRateLimitData {
             five_hour_percent,
-            seven_day_percent: None,
+            seven_day_percent,
             five_hour_resets_at: None,
             seven_day_resets_at: None,
             plan_label: None,
