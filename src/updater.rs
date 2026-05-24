@@ -61,10 +61,10 @@ impl Updater {
     /// Check for updates (rate-limited to CHECK_INTERVAL).
     pub fn check(&self) -> Option<UpdateInfo> {
         let mut state = self.state.lock().unwrap();
-        if let Some(last) = state.last_check {
-            if last.elapsed() < CHECK_INTERVAL {
-                return state.available.clone();
-            }
+        if let Some(last) = state.last_check
+            && last.elapsed() < CHECK_INTERVAL
+        {
+            return state.available.clone();
         }
         state.last_check = Some(Instant::now());
 
@@ -154,14 +154,14 @@ fn check_github_release() -> Result<Option<UpdateInfo>, String> {
     let remote_ver = semver::Version::parse(remote_tag).map_err(|e| e.to_string())?;
     let current_ver = semver::Version::parse(CURRENT_VERSION).map_err(|e| e.to_string())?;
 
-    if remote_ver > current_ver {
-        if let Some(asset) = response.assets.iter().find(|a| a.name == ASSET_NAME) {
-            return Ok(Some(UpdateInfo {
-                version: remote_tag.to_string(),
-                download_url: asset.browser_download_url.clone(),
-                install_kind: current_install_kind(),
-            }));
-        }
+    if remote_ver > current_ver
+        && let Some(asset) = response.assets.iter().find(|a| a.name == ASSET_NAME)
+    {
+        return Ok(Some(UpdateInfo {
+            version: remote_tag.to_string(),
+            download_url: asset.browser_download_url.clone(),
+            install_kind: current_install_kind(),
+        }));
     }
 
     Ok(None)
@@ -426,6 +426,7 @@ impl UpdateLock {
             .create(true)
             .read(true)
             .write(true)
+            .truncate(false)
             .open(&path)
             .map_err(|e| format!("open update lock failed: {}", e))?;
         let rc = unsafe {
@@ -445,11 +446,11 @@ impl UpdateLock {
     }
 }
 
-fn restart(binary: &PathBuf) -> ! {
+fn restart(binary: &Path) -> ! {
     restart_app(binary);
 }
 
-pub fn restart_app(binary: &PathBuf) -> ! {
+pub fn restart_app(binary: &Path) -> ! {
     // If running from .app bundle, use `open` to relaunch so macOS sets up
     // the proper NSApplication context (required for menu bar tray icon).
     if let Some(app_path) = find_parent_app_bundle(binary) {
@@ -512,8 +513,8 @@ pub fn homebrew_relaunch_binary() -> Result<PathBuf, String> {
 }
 
 /// Walk up the path to find a `.app` bundle parent directory.
-fn find_parent_app_bundle(binary: &PathBuf) -> Option<PathBuf> {
-    let mut path = binary.as_path();
+fn find_parent_app_bundle(binary: &Path) -> Option<PathBuf> {
+    let mut path = binary;
     while let Some(parent) = path.parent() {
         if parent.extension().is_some_and(|ext| ext == "app") {
             return Some(parent.to_path_buf());

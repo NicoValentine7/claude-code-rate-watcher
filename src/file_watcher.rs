@@ -36,16 +36,16 @@ pub fn start_watcher(sender: Sender<WatcherMessage>) -> notify::Result<impl Watc
     let targets = watch_targets(&home_dir, statusline_data.clone());
 
     let mut watcher = notify::recommended_watcher(move |res: Result<Event, notify::Error>| {
-        if let Ok(event) = res {
-            if is_change_event(&event.kind) {
-                if should_forward_statusline_update(&event, statusline_data.as_deref()) {
-                    let _ = sender.send(WatcherMessage::StatusLineUpdate);
-                    return;
-                }
+        if let Ok(event) = res
+            && is_change_event(&event.kind)
+        {
+            if should_forward_statusline_update(&event, statusline_data.as_deref()) {
+                let _ = sender.send(WatcherMessage::StatusLineUpdate);
+                return;
+            }
 
-                if should_forward_session_update(&event) {
-                    let _ = sender.send(WatcherMessage::FileChanged);
-                }
+            if should_forward_session_update(&event) {
+                let _ = sender.send(WatcherMessage::FileChanged);
             }
         }
     })?;
@@ -149,19 +149,18 @@ fn watch_targets(home_dir: &Path, statusline_data: Option<PathBuf>) -> Vec<Watch
         });
     }
 
-    if let Some(sl_path) = statusline_data {
-        if let Some(parent) = sl_path.parent() {
-            if parent.exists() {
-                let parent_path = parent.to_path_buf();
-                if !targets.iter().any(|target| target.path == parent_path) {
-                    targets.push(WatchTarget {
-                        kind: WatchTargetKind::StatuslineParent,
-                        path: parent_path,
-                        mode: RecursiveMode::NonRecursive,
-                        required: false,
-                    });
-                }
-            }
+    if let Some(sl_path) = statusline_data
+        && let Some(parent) = sl_path.parent()
+        && parent.exists()
+    {
+        let parent_path = parent.to_path_buf();
+        if !targets.iter().any(|target| target.path == parent_path) {
+            targets.push(WatchTarget {
+                kind: WatchTargetKind::StatuslineParent,
+                path: parent_path,
+                mode: RecursiveMode::NonRecursive,
+                required: false,
+            });
         }
     }
 

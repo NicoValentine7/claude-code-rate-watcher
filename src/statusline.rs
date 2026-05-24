@@ -83,7 +83,7 @@ pub fn read_rate_data() -> Option<ApiRateLimitData> {
 }
 
 /// Check if the file was modified within the stale threshold.
-fn is_file_fresh(path: &PathBuf) -> bool {
+fn is_file_fresh(path: &Path) -> bool {
     std::fs::metadata(path)
         .and_then(|m| m.modified())
         .map(|mtime| SystemTime::now().duration_since(mtime).unwrap_or_default() < STALE_THRESHOLD)
@@ -197,23 +197,21 @@ pub fn is_installed() -> bool {
     }
 
     // Check if settings.json points to our script
-    if let Ok(content) = std::fs::read_to_string(&settings_path) {
-        if let Ok(settings) = serde_json::from_str::<serde_json::Value>(&content) {
-            if let Some(cmd) = settings
-                .get("statusLine")
-                .and_then(|v| v.get("command"))
-                .and_then(|v| v.as_str())
-            {
-                return cmd.contains(HELPER_SCRIPT_FILENAME);
-            }
-        }
+    if let Ok(content) = std::fs::read_to_string(&settings_path)
+        && let Ok(settings) = serde_json::from_str::<serde_json::Value>(&content)
+        && let Some(cmd) = settings
+            .get("statusLine")
+            .and_then(|v| v.get("command"))
+            .and_then(|v| v.as_str())
+    {
+        return cmd.contains(HELPER_SCRIPT_FILENAME);
     }
 
     false
 }
 
 /// Configure the statusLine entry in ~/.claude/settings.json.
-fn configure_settings(script_path: &PathBuf) -> Result<(), String> {
+fn configure_settings(script_path: &Path) -> Result<(), String> {
     let settings_path = dirs::home_dir()
         .ok_or("Cannot find home directory")?
         .join(".claude")
@@ -279,10 +277,7 @@ fn write_atomic(path: &Path, content: &[u8], mode: Option<u32>) -> Result<(), St
     Ok(())
 }
 
-fn configured_settings(
-    mut settings: serde_json::Value,
-    script_path: &PathBuf,
-) -> serde_json::Value {
+fn configured_settings(mut settings: serde_json::Value, script_path: &Path) -> serde_json::Value {
     let existing_command = settings
         .get("statusLine")
         .and_then(|v| v.get("command"))
