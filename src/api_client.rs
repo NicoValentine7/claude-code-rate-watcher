@@ -108,11 +108,19 @@ pub struct ApiPoller {
     is_active: Arc<Mutex<bool>>,
     /// Whether statusline integration is providing fresh data
     statusline_fresh: Arc<Mutex<bool>>,
+    /// Source of the current Claude data, used to invalidate statusline data safely.
+    data_source: Arc<Mutex<Option<ClaudeDataSource>>>,
     /// Last manual refresh timestamp (for cooldown throttling)
     last_manual_refresh: Arc<Mutex<Option<Instant>>>,
     credentials: Arc<dyn auth::CredentialProvider>,
     http: Arc<dyn RateLimitHttpClient>,
     backoff: BackoffPolicy,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClaudeDataSource {
+    Api,
+    StatusLine,
 }
 
 impl ApiPoller {
@@ -140,6 +148,7 @@ impl ApiPoller {
             cache_ttl: Arc::new(Mutex::new(CACHE_TTL_ACTIVE)),
             is_active: Arc::new(Mutex::new(false)),
             statusline_fresh: Arc::new(Mutex::new(false)),
+            data_source: Arc::new(Mutex::new(None)),
             last_manual_refresh: Arc::new(Mutex::new(None)),
             credentials,
             http,
@@ -156,13 +165,24 @@ impl ApiPoller {
     /// Update data from statusline (called when ccrw-rate-data.json changes).
     pub fn set_statusline_data(&self, data: ApiRateLimitData) {
         *self.statusline_fresh.lock().unwrap() = true;
-        self.store_success(data);
+        self.store_success(data, ClaudeDataSource::StatusLine);
         eprintln!("[api] Updated from statusline data");
     }
 
     /// Mark statusline data as stale (e.g., file too old).
     pub fn clear_statusline(&self) {
         *self.statusline_fresh.lock().unwrap() = false;
+        if *self.data_source.lock().unwrap() == Some(ClaudeDataSource::StatusLine) {
+            let mut data = self.data.lock().unwrap();
+            if data.is_live {
+                data.is_live = false;
+                data.error_message = Some("StatusLine data is stale".to_string());
+                data.error_detail = None;
+                data.retry_at = None;
+                data.suggest_relogin = false;
+            }
+        }
+        *self.last_fetch.lock().unwrap() = None;
     }
 
     pub fn get_data(&self) -> ApiRateLimitData {
@@ -286,9 +306,10 @@ impl ApiPoller {
         self.try_fetch(&credential);
     }
 
-    fn store_success(&self, result: ApiRateLimitData) {
+    fn store_success(&self, result: ApiRateLimitData, source: ClaudeDataSource) {
         *self.last_good.lock().unwrap() = Some(result.clone());
         *self.data.lock().unwrap() = result;
+        *self.data_source.lock().unwrap() = Some(source);
         *self.last_fetch.lock().unwrap() = Some(Instant::now());
         let active = *self.is_active.lock().unwrap();
         *self.cache_ttl.lock().unwrap() = if active {
@@ -299,10 +320,12 @@ impl ApiPoller {
     }
 
     fn try_fetch(&self, credential: &AuthCredential) {
+        let mut effective_credential = credential.clone();
+
         // Try /api/oauth/usage first
-        match self.http.usage(credential) {
+        match self.http.usage(&effective_credential) {
             Ok(result) => {
-                self.store_success(result);
+                self.store_success(result, ClaudeDataSource::Api);
                 return;
             }
             Err(err) => {
@@ -313,11 +336,12 @@ impl ApiPoller {
 
                 if err.is_auth_error {
                     // Try refresh and retry once
-                    if let AuthCredential::Bearer(_) = credential {
+                    if matches!(&effective_credential, AuthCredential::Bearer(_)) {
                         if self.credentials.refresh_token().is_ok() {
                             if let Some(new_cred) = self.credentials.get_credential() {
+                                effective_credential = new_cred.clone();
                                 if let Ok(result) = self.http.usage(&new_cred) {
-                                    self.store_success(result);
+                                    self.store_success(result, ClaudeDataSource::Api);
                                     return;
                                 }
                             }
@@ -333,21 +357,12 @@ impl ApiPoller {
                         eprintln!(
                             "[api] 429 received, running `claude auth status` to refresh session..."
                         );
-                        let claude_bin = auth::find_claude_binary()
-                            .unwrap_or_else(|| std::path::PathBuf::from("claude"));
-                        let auth_ok = std::process::Command::new(&claude_bin)
-                            .args(["auth", "status"])
-                            .stdout(std::process::Stdio::null())
-                            .stderr(std::process::Stdio::null())
-                            .status()
-                            .map(|s| s.success())
-                            .unwrap_or(false);
-                        if auth_ok {
+                        if self.credentials.refresh_session_status() {
                             eprintln!("[api] `claude auth status` succeeded, retrying API call...");
                             // Re-read credential and retry immediately
                             if let Some(new_cred) = self.credentials.get_credential() {
                                 if let Ok(result) = self.http.usage(&new_cred) {
-                                    self.store_success(result);
+                                    self.store_success(result, ClaudeDataSource::Api);
                                     return;
                                 }
                             }
@@ -375,10 +390,10 @@ impl ApiPoller {
         }
 
         // Fallback: Haiku probe (Bearer token only)
-        if let AuthCredential::Bearer(token) = credential {
+        if let AuthCredential::Bearer(token) = &effective_credential {
             match self.http.haiku_probe(token) {
                 Ok(result) => {
-                    self.store_success(result);
+                    self.store_success(result, ClaudeDataSource::Api);
                     return;
                 }
                 Err(err) => {
@@ -392,7 +407,7 @@ impl ApiPoller {
                                     self.credentials.get_credential()
                                 {
                                     if let Ok(result) = self.http.haiku_probe(&new_token) {
-                                        self.store_success(result);
+                                        self.store_success(result, ClaudeDataSource::Api);
                                         return;
                                     }
                                 }
@@ -609,6 +624,10 @@ mod tests {
         fn refresh_token(&self) -> Result<String, String> {
             Ok("refreshed-token".to_string())
         }
+
+        fn refresh_session_status(&self) -> bool {
+            true
+        }
     }
 
     struct FakeHttp {
@@ -680,5 +699,45 @@ mod tests {
         assert_eq!(http.usage_calls.load(Ordering::SeqCst), 0);
         assert!(data.auth_missing);
         assert_eq!(data.error_message.as_deref(), Some("No credentials found"));
+    }
+
+    #[test]
+    fn clear_statusline_marks_statusline_data_stale_and_forces_api_poll() {
+        let credentials = Arc::new(FakeCredentials {
+            credential: Some(AuthCredential::Bearer("token".to_string())),
+            expired: false,
+        });
+        let http = Arc::new(FakeHttp {
+            usage_calls: AtomicUsize::new(0),
+            data: ApiRateLimitData {
+                five_hour_percent: Some(42),
+                is_live: true,
+                ..Default::default()
+            },
+        });
+        let poller =
+            ApiPoller::new_with_dependencies(credentials, http.clone(), BackoffPolicy::default());
+
+        poller.set_statusline_data(ApiRateLimitData {
+            five_hour_percent: Some(80),
+            is_live: true,
+            ..Default::default()
+        });
+        poller.clear_statusline();
+
+        let stale = poller.get_data();
+        assert_eq!(stale.five_hour_percent, Some(80));
+        assert!(!stale.is_live);
+        assert_eq!(
+            stale.error_message.as_deref(),
+            Some("StatusLine data is stale")
+        );
+
+        poller.poll();
+
+        assert_eq!(http.usage_calls.load(Ordering::SeqCst), 1);
+        let data = poller.get_data();
+        assert_eq!(data.five_hour_percent, Some(42));
+        assert!(data.is_live);
     }
 }

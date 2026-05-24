@@ -15,11 +15,16 @@ const GITHUB_OWNER: &str = "NicoValentine7";
 const GITHUB_REPO: &str = "claude-code-rate-watcher";
 const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 3600); // 6 hours
 const ASSET_NAME: &str = "claude-code-rate-watcher-macos-universal.tar.gz";
+const RELEASE_METADATA_MAX_BYTES: u64 = 512 * 1024;
+const TARBALL_MAX_BYTES: u64 = 64 * 1024 * 1024;
+const EXTRACTED_BINARY_MAX_BYTES: u64 = 128 * 1024 * 1024;
+const VERSION_SMOKE_TIMEOUT: Duration = Duration::from_secs(5);
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct UpdateInfo {
     pub version: String,
     pub download_url: String,
+    pub install_kind: InstallKind,
 }
 
 #[derive(Deserialize)]
@@ -82,7 +87,8 @@ impl Updater {
         let _update_lock = UpdateLock::acquire()?;
         let tarball = download_tarball(&info.download_url)?;
         let new_binary = extract_binary(&tarball)?;
-        verify_binary_version(&new_binary, &info.version)?;
+        verify_binary_metadata(&new_binary.path)?;
+        verify_binary_version(&new_binary.path, &info.version)?;
 
         let original_permissions = fs::metadata(&binary)
             .map_err(|e| format!("metadata failed: {}", e))?
@@ -91,7 +97,7 @@ impl Updater {
         let _ = fs::remove_file(&backup);
         fs::rename(&binary, &backup).map_err(|e| format!("backup failed: {}", e))?;
 
-        match fs::rename(&new_binary, &binary) {
+        match fs::rename(&new_binary.path, &binary) {
             Ok(_) => {
                 let mut perms = original_permissions;
                 perms.set_mode(perms.mode() | 0o755);
@@ -100,7 +106,7 @@ impl Updater {
                     return Err(format!("permission update failed: {}", e));
                 }
                 if let Err(e) = verify_binary_version(&binary, &info.version) {
-                    let _ = fs::rename(&binary, &new_binary);
+                    let _ = fs::rename(&binary, &new_binary.path);
                     let _ = fs::rename(&backup, &binary);
                     return Err(format!("installed binary verification failed: {}", e));
                 }
@@ -117,7 +123,7 @@ impl Updater {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub enum InstallKind {
     Homebrew,
     AppBundle,
@@ -131,14 +137,18 @@ fn check_github_release() -> Result<Option<UpdateInfo>, String> {
         GITHUB_OWNER, GITHUB_REPO
     );
 
-    let response: GitHubRelease = ureq::get(&url)
+    let response = updater_agent()
+        .get(&url)
         .header("User-Agent", "claude-code-rate-watcher")
         .header("Accept", "application/vnd.github.v3+json")
         .call()
-        .map_err(|e| e.to_string())?
-        .body_mut()
-        .read_json()
         .map_err(|e| e.to_string())?;
+    let body = read_limited(
+        response.into_body().as_reader(),
+        RELEASE_METADATA_MAX_BYTES,
+        "release metadata",
+    )?;
+    let response: GitHubRelease = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
 
     let remote_tag = response.tag_name.trim_start_matches('v');
     let remote_ver = semver::Version::parse(remote_tag).map_err(|e| e.to_string())?;
@@ -149,16 +159,12 @@ fn check_github_release() -> Result<Option<UpdateInfo>, String> {
             return Ok(Some(UpdateInfo {
                 version: remote_tag.to_string(),
                 download_url: asset.browser_download_url.clone(),
+                install_kind: current_install_kind(),
             }));
         }
     }
 
     Ok(None)
-}
-
-/// Detect if running from a Homebrew Cellar install.
-pub fn is_homebrew_install() -> bool {
-    current_install_kind() == InstallKind::Homebrew
 }
 
 pub fn current_install_kind() -> InstallKind {
@@ -222,24 +228,32 @@ fn current_binary_path() -> Result<PathBuf, String> {
 }
 
 fn download_tarball(url: &str) -> Result<Vec<u8>, String> {
-    let response = ureq::get(url)
+    let response = updater_agent()
+        .get(url)
         .header("User-Agent", "claude-code-rate-watcher")
         .call()
         .map_err(|e| format!("download failed: {}", e))?;
-    let mut buf = Vec::new();
-    response
-        .into_body()
-        .as_reader()
-        .read_to_end(&mut buf)
-        .map_err(|e| format!("read failed: {}", e))?;
-    Ok(buf)
+    read_limited(
+        response.into_body().as_reader(),
+        TARBALL_MAX_BYTES,
+        "release asset",
+    )
 }
 
-fn extract_binary(tarball: &[u8]) -> Result<PathBuf, String> {
+struct StagedBinary {
+    _dir: tempfile::TempDir,
+    path: PathBuf,
+}
+
+fn extract_binary(tarball: &[u8]) -> Result<StagedBinary, String> {
     let decoder = GzDecoder::new(tarball);
     let mut archive = tar::Archive::new(decoder);
-    let tmp_dir = std::env::temp_dir().join(format!("crw-update-{}", std::process::id()));
-    fs::create_dir_all(&tmp_dir).map_err(|e| e.to_string())?;
+    let tmp_dir = tempfile::Builder::new()
+        .prefix("ccrw-update-")
+        .tempdir()
+        .map_err(|e| format!("create staging dir failed: {}", e))?;
+    fs::set_permissions(tmp_dir.path(), fs::Permissions::from_mode(0o700))
+        .map_err(|e| format!("secure staging dir failed: {}", e))?;
 
     let mut extracted = None;
     for entry in archive
@@ -249,7 +263,8 @@ fn extract_binary(tarball: &[u8]) -> Result<PathBuf, String> {
         let mut entry = entry.map_err(|e| format!("read tar entry failed: {}", e))?;
         let path = entry
             .path()
-            .map_err(|e| format!("read tar path failed: {}", e))?;
+            .map_err(|e| format!("read tar path failed: {}", e))?
+            .into_owned();
         let name = path
             .file_name()
             .and_then(|value| value.to_str())
@@ -261,26 +276,72 @@ fn extract_binary(tarball: &[u8]) -> Result<PathBuf, String> {
         if path.components().count() != 1 {
             return Err("release tarball must contain the binary at top level".to_string());
         }
+        if !path
+            .components()
+            .all(|component| matches!(component, std::path::Component::Normal(_)))
+        {
+            return Err("release tarball contains an unsafe binary path".to_string());
+        }
+        if !entry.header().entry_type().is_file() {
+            return Err("release tarball candidate must be a regular file".to_string());
+        }
+        let size = entry
+            .header()
+            .size()
+            .map_err(|e| format!("read tar entry size failed: {}", e))?;
+        if size == 0 || size > EXTRACTED_BINARY_MAX_BYTES {
+            return Err(format!("release binary size is invalid: {} bytes", size));
+        }
         if extracted.is_some() {
             return Err("release tarball contains multiple candidate binaries".to_string());
         }
-        let output = tmp_dir.join("ccrw");
-        entry
-            .unpack(&output)
-            .map_err(|e| format!("extract failed: {}", e))?;
+        let output = tmp_dir.path().join("ccrw");
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&output)
+            .map_err(|e| format!("create staged binary failed: {}", e))?;
+        std::io::copy(&mut entry, &mut file).map_err(|e| format!("extract failed: {}", e))?;
+        file.sync_all()
+            .map_err(|e| format!("sync staged binary failed: {}", e))?;
         fs::set_permissions(&output, fs::Permissions::from_mode(0o755))
             .map_err(|e| format!("set extracted permissions failed: {}", e))?;
         extracted = Some(output);
     }
 
-    extracted.ok_or_else(|| "binary not found in tarball".to_string())
+    extracted
+        .map(|path| StagedBinary {
+            _dir: tmp_dir,
+            path,
+        })
+        .ok_or_else(|| "binary not found in tarball".to_string())
 }
 
 fn verify_binary_version(binary: &Path, version: &str) -> Result<(), String> {
-    let output = Command::new(binary)
+    let mut child = Command::new(binary)
         .arg("--version")
-        .output()
-        .map_err(|e| format!("failed to run extracted binary: {}", e))?;
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed to run binary smoke test: {}", e))?;
+    let started = Instant::now();
+    let output = loop {
+        if child
+            .try_wait()
+            .map_err(|e| format!("failed to poll binary smoke test: {}", e))?
+            .is_some()
+        {
+            break child
+                .wait_with_output()
+                .map_err(|e| format!("failed to read binary smoke test output: {}", e))?;
+        }
+        if started.elapsed() > VERSION_SMOKE_TIMEOUT {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("binary --version timed out".to_string());
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    };
     if !output.status.success() {
         return Err(format!("binary --version exited with {}", output.status));
     }
@@ -290,6 +351,61 @@ fn verify_binary_version(binary: &Path, version: &str) -> Result<(), String> {
         return Err(format!("expected '{}', got '{}'", expected, stdout));
     }
     Ok(())
+}
+
+fn verify_binary_metadata(binary: &Path) -> Result<(), String> {
+    let metadata = fs::metadata(binary).map_err(|e| format!("staged binary metadata: {}", e))?;
+    if !metadata.is_file() {
+        return Err("staged binary is not a regular file".to_string());
+    }
+    let len = metadata.len();
+    if len == 0 || len > EXTRACTED_BINARY_MAX_BYTES {
+        return Err(format!("staged binary size is invalid: {} bytes", len));
+    }
+
+    let mut file = File::open(binary).map_err(|e| format!("open staged binary failed: {}", e))?;
+    let mut magic = [0_u8; 4];
+    file.read_exact(&mut magic)
+        .map_err(|e| format!("read staged binary magic failed: {}", e))?;
+    if !is_mach_o_magic(magic) {
+        return Err("staged binary is not a Mach-O executable".to_string());
+    }
+
+    Ok(())
+}
+
+fn is_mach_o_magic(magic: [u8; 4]) -> bool {
+    matches!(
+        magic,
+        [0xfe, 0xed, 0xfa, 0xce]
+            | [0xce, 0xfa, 0xed, 0xfe]
+            | [0xfe, 0xed, 0xfa, 0xcf]
+            | [0xcf, 0xfa, 0xed, 0xfe]
+            | [0xca, 0xfe, 0xba, 0xbe]
+            | [0xbe, 0xba, 0xfe, 0xca]
+            | [0xca, 0xfe, 0xba, 0xbf]
+            | [0xbf, 0xba, 0xfe, 0xca]
+    )
+}
+
+fn updater_agent() -> ureq::Agent {
+    ureq::Agent::new_with_config(
+        ureq::config::Config::builder()
+            .timeout_global(Some(Duration::from_secs(20)))
+            .build(),
+    )
+}
+
+fn read_limited<R: Read>(reader: R, max_bytes: u64, label: &str) -> Result<Vec<u8>, String> {
+    let mut limited = reader.take(max_bytes + 1);
+    let mut buf = Vec::new();
+    limited
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("read {} failed: {}", label, e))?;
+    if buf.len() as u64 > max_bytes {
+        return Err(format!("{} exceeds {} bytes", label, max_bytes));
+    }
+    Ok(buf)
 }
 
 struct UpdateLock {
@@ -346,12 +462,13 @@ pub fn restart_app(binary: &PathBuf) -> ! {
     // Spawn new process via shell with a short delay so this process can
     // fully exit and release the macOS WindowServer / tray icon resources
     // before the new instance starts up.
+    // The binary path is passed as an argument, not interpolated into shell code.
     // Use setsid() to create a new session, fully detaching the child
     // from this process's session so macOS won't kill it on parent exit.
     let bin_str = binary.to_string_lossy().to_string();
     unsafe {
         let _ = std::process::Command::new("/bin/sh")
-            .args(["-c", &format!("sleep 2 && exec \"{}\"", bin_str)])
+            .args(["-c", "sleep 2; exec \"$1\"", "ccrw-restart", &bin_str])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -362,6 +479,36 @@ pub fn restart_app(binary: &PathBuf) -> ! {
             .spawn();
     }
     std::process::exit(0);
+}
+
+pub fn brew_binary() -> PathBuf {
+    ["/opt/homebrew/bin/brew", "/usr/local/bin/brew"]
+        .iter()
+        .map(PathBuf::from)
+        .find(|path| path.exists())
+        .unwrap_or_else(|| PathBuf::from("brew"))
+}
+
+pub fn homebrew_relaunch_binary() -> Result<PathBuf, String> {
+    let output = Command::new(brew_binary())
+        .arg("--prefix")
+        .output()
+        .map_err(|e| format!("brew --prefix failed: {}", e))?;
+    if !output.status.success() {
+        return Err(format!("brew --prefix exited with {}", output.status));
+    }
+
+    let prefix = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let stable_bin = PathBuf::from(prefix).join("bin").join("ccrw");
+    if stable_bin.exists() {
+        return Ok(stable_bin);
+    }
+
+    ["/opt/homebrew/bin/ccrw", "/usr/local/bin/ccrw"]
+        .iter()
+        .map(PathBuf::from)
+        .find(|path| path.exists())
+        .ok_or_else(|| "could not find stable Homebrew ccrw binary".to_string())
 }
 
 /// Walk up the path to find a `.app` bundle parent directory.
@@ -412,5 +559,20 @@ mod tests {
             install_kind_for_path(Path::new("/Users/nico/projects/ccrw/target/release/ccrw")),
             InstallKind::LooseBinary
         );
+    }
+
+    #[test]
+    fn mach_o_magic_accepts_common_macos_executable_headers() {
+        assert!(is_mach_o_magic([0xca, 0xfe, 0xba, 0xbe]));
+        assert!(is_mach_o_magic([0xfe, 0xed, 0xfa, 0xcf]));
+        assert!(!is_mach_o_magic(*b"nope"));
+    }
+
+    #[test]
+    fn read_limited_rejects_oversized_body() {
+        let err = read_limited(std::io::Cursor::new(vec![1_u8; 4]), 3, "test body")
+            .expect_err("oversized bodies must fail");
+
+        assert!(err.contains("test body exceeds 3 bytes"));
     }
 }

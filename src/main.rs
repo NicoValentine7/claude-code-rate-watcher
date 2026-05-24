@@ -30,6 +30,7 @@ enum AppEvent {
     CodexRefreshTick,
     UpdateAvailable(updater::UpdateInfo),
     UpdateNotAvailable,
+    UpdateFailed(String),
     Resize(f64),
     AuthLoginFailed(String),
     ManualRefresh,
@@ -155,28 +156,57 @@ fn main() {
                     });
                 }
                 "apply_update" => {
-                    if updater::is_homebrew_install() {
-                        // Homebrew install: run brew upgrade in background, then restart
-                        std::thread::spawn(|| {
-                            let status = std::process::Command::new("brew")
+                    match updater::current_install_kind() {
+                        updater::InstallKind::Homebrew => {
+                            // Homebrew install: run brew upgrade in background, then restart via stable bin path.
+                            let proxy_update = proxy_ipc.clone();
+                            std::thread::spawn(move || {
+                                let status = std::process::Command::new(updater::brew_binary())
                                 .args(["upgrade", "NicoValentine7/tap/claude-code-rate-watcher"])
                                 .status();
-                            match status {
-                                Ok(s) if s.success() => {
-                                    // Restart with the upgraded binary
-                                    let binary = std::env::current_exe().unwrap();
-                                    updater::restart_app(&binary);
+                                match status {
+                                    Ok(s) if s.success() => match updater::homebrew_relaunch_binary()
+                                    {
+                                        Ok(binary) => updater::restart_app(&binary),
+                                        Err(e) => {
+                                            let _ =
+                                                proxy_update.send_event(AppEvent::UpdateFailed(e));
+                                        }
+                                    },
+                                    Ok(s) => {
+                                        let msg = format!("brew upgrade exited with: {}", s);
+                                        eprintln!("{}", msg);
+                                        let _ = proxy_update.send_event(AppEvent::UpdateFailed(msg));
+                                    }
+                                    Err(e) => {
+                                        let msg = format!("brew upgrade failed: {}", e);
+                                        eprintln!("{}", msg);
+                                        let _ = proxy_update.send_event(AppEvent::UpdateFailed(msg));
+                                    }
                                 }
-                                Ok(s) => eprintln!("brew upgrade exited with: {}", s),
-                                Err(e) => eprintln!("brew upgrade failed: {}", e),
+                            });
+                        }
+                        updater::InstallKind::LooseBinary => {
+                            if let Some(info) = updater_ipc.get_available() {
+                                let proxy_update = proxy_ipc.clone();
+                                std::thread::spawn(move || {
+                                    if let Err(e) = updater::Updater::apply_update(&info) {
+                                        eprintln!("Update failed: {}", e);
+                                        let _ = proxy_update.send_event(AppEvent::UpdateFailed(e));
+                                    }
+                                });
                             }
-                        });
-                    } else if let Some(info) = updater_ipc.get_available() {
-                        std::thread::spawn(move || {
-                            if let Err(e) = updater::Updater::apply_update(&info) {
-                                eprintln!("Update failed: {}", e);
-                            }
-                        });
+                        }
+                        updater::InstallKind::AppBundle => {
+                            let _ = proxy_ipc.send_event(AppEvent::UpdateFailed(
+                                "This app bundle install cannot be updated in-place yet. Use Homebrew or download the latest release.".to_string(),
+                            ));
+                        }
+                        updater::InstallKind::Unknown => {
+                            let _ = proxy_ipc.send_event(AppEvent::UpdateFailed(
+                                "This install location cannot be updated safely. Download the latest release or reinstall with Homebrew.".to_string(),
+                            ));
+                        }
                     }
                 }
                 _ => {}
@@ -336,6 +366,9 @@ fn main() {
                     notifier.check_and_notify(effective_pct);
                 } else {
                     api_poller.clear_statusline();
+                    api_poller.poll();
+                    let api_data = api_poller.get_data();
+                    render_rate_state(&webview, &tray_app, &mut codex_cache, &api_data);
                 }
             }
 
@@ -377,12 +410,19 @@ fn main() {
             }
 
             Event::UserEvent(AppEvent::UpdateAvailable(ref info)) => {
-                let js = format!("showUpdateBanner('{}')", info.version.replace('\'', "\\'"));
-                let _ = webview.evaluate_script(&js);
+                if let Ok(json) = serde_json::to_string(info) {
+                    let _ = webview.evaluate_script(&format!("showUpdateBanner({})", json));
+                }
             }
 
             Event::UserEvent(AppEvent::UpdateNotAvailable) => {
                 let _ = webview.evaluate_script("showUpToDate()");
+            }
+
+            Event::UserEvent(AppEvent::UpdateFailed(ref msg)) => {
+                if let Ok(json) = serde_json::to_string(msg) {
+                    let _ = webview.evaluate_script(&format!("showUpdateFailed({})", json));
+                }
             }
 
             Event::UserEvent(AppEvent::AuthLoginFailed(ref msg)) => {

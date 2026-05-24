@@ -41,13 +41,9 @@ pub fn ensure_app_bundle() {
     if plist_path.exists() && executable_path.exists() {
         if let Ok(content) = fs::read_to_string(&plist_path) {
             if content.contains(&format!("<string>{}</string>", version)) {
-                // Check if the binary is up to date by comparing file sizes
-                if let (Ok(src_meta), Ok(dst_meta)) =
-                    (fs::metadata(&current_bin), fs::metadata(&executable_path))
-                {
-                    if src_meta.len() == dst_meta.len() {
-                        return; // Already up to date
-                    }
+                // Check if the copied binary is byte-for-byte current.
+                if files_equal(&current_bin, &executable_path).unwrap_or(false) {
+                    return; // Already up to date
                 }
             }
         }
@@ -126,4 +122,15 @@ fn create_app_bundle(
         .map_err(|e| e.to_string())?;
 
     Ok(())
+}
+
+fn files_equal(left: &PathBuf, right: &PathBuf) -> Result<bool, String> {
+    let left_meta = fs::metadata(left).map_err(|e| e.to_string())?;
+    let right_meta = fs::metadata(right).map_err(|e| e.to_string())?;
+    if left_meta.len() != right_meta.len() {
+        return Ok(false);
+    }
+    let left_bytes = fs::read(left).map_err(|e| e.to_string())?;
+    let right_bytes = fs::read(right).map_err(|e| e.to_string())?;
+    Ok(left_bytes == right_bytes)
 }
