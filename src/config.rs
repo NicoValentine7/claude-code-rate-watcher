@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 fn enabled() -> bool {
     true
@@ -73,8 +74,27 @@ pub fn save(config: &Config) {
         let _ = std::fs::create_dir_all(parent);
     }
     if let Ok(json) = serde_json::to_string_pretty(config) {
-        let _ = std::fs::write(&path, json);
+        let _ = write_atomic(&path, json.as_bytes());
     }
+}
+
+fn write_atomic(path: &Path, content: &[u8]) -> Result<(), String> {
+    let parent = path.parent().ok_or("Cannot find config parent")?;
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".ccrw-config.")
+        .tempfile_in(parent)
+        .map_err(|e| format!("Failed to create config temp file: {}", e))?;
+    tmp.write_all(content)
+        .map_err(|e| format!("Failed to write config temp file: {}", e))?;
+    tmp.as_file_mut()
+        .sync_all()
+        .map_err(|e| format!("Failed to sync config temp file: {}", e))?;
+    tmp.persist(path)
+        .map_err(|e| format!("Failed to replace config file: {}", e.error))?;
+    if let Ok(dir) = std::fs::File::open(parent) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -1,6 +1,7 @@
 use crate::api_client::ApiRateLimitData;
 use serde::Deserialize;
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 const RATE_DATA_FILENAME: &str = "ccrw-rate-data.json";
@@ -94,6 +95,14 @@ fn is_file_fresh(path: &PathBuf) -> bool {
 pub fn install() -> Result<bool, String> {
     let script_path = helper_script_path().ok_or("Cannot find home directory")?;
     let data_path = rate_data_path().ok_or("Cannot find home directory")?;
+    let claude_dir = script_path
+        .parent()
+        .ok_or("Cannot find Claude settings directory")?;
+    std::fs::create_dir_all(claude_dir)
+        .map_err(|e| format!("Failed to create Claude settings directory: {}", e))?;
+    let data_path_string = data_path.to_string_lossy().into_owned();
+    let data_path_literal = serde_json::to_string(&data_path_string)
+        .map_err(|e| format!("Failed to quote data path: {}", e))?;
 
     // Write helper script
     let script_content = format!(
@@ -104,7 +113,7 @@ pub fn install() -> Result<bool, String> {
 
 input=$(cat)
 echo "$input" | python3 -c "
-import sys, json, time
+import os, sys, json, time, tempfile
 try:
     data = json.load(sys.stdin)
     rl = data.get('rate_limits', {{}})
@@ -125,26 +134,42 @@ try:
             out['seven_day_resets_at'] = str(ra)
     out['is_live'] = True
     out['timestamp'] = int(time.time())
-    with open('{data_path}', 'w') as f:
-        json.dump(out, f)
+    target = {data_path_literal}
+    directory = os.path.dirname(target)
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix='.ccrw-rate-data.', suffix='.tmp', dir=directory)
+    try:
+        with os.fdopen(fd, 'w') as f:
+            json.dump(out, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, target)
+        try:
+            dir_fd = os.open(directory, os.O_DIRECTORY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except Exception:
+            pass
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except Exception:
+            pass
+        raise
 except Exception:
     pass
 " 2>/dev/null
+if [ -n "${{CCRW_ORIGINAL_STATUSLINE:-}}" ]; then
+    printf "%s" "$input" | bash -lc "$CCRW_ORIGINAL_STATUSLINE"
+fi
 "#,
-        data_path = data_path.display()
+        data_path = data_path.display(),
+        data_path_literal = data_path_literal
     );
 
-    std::fs::write(&script_path, script_content)
-        .map_err(|e| format!("Failed to write helper script: {}", e))?;
-
-    // Make executable
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let perms = std::fs::Permissions::from_mode(0o755);
-        std::fs::set_permissions(&script_path, perms)
-            .map_err(|e| format!("Failed to set script permissions: {}", e))?;
-    }
+    write_atomic(&script_path, script_content.as_bytes(), Some(0o755))?;
 
     // Update ~/.claude/settings.json
     configure_settings(&script_path)?;
@@ -193,8 +218,12 @@ fn configure_settings(script_path: &PathBuf) -> Result<(), String> {
         .ok_or("Cannot find home directory")?
         .join(".claude")
         .join("settings.json");
+    if let Some(parent) = settings_path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create Claude settings directory: {}", e))?;
+    }
 
-    let mut settings: serde_json::Value = if settings_path.exists() {
+    let settings: serde_json::Value = if settings_path.exists() {
         let content = std::fs::read_to_string(&settings_path)
             .map_err(|e| format!("Failed to read settings.json: {}", e))?;
         serde_json::from_str(&content)
@@ -203,31 +232,183 @@ fn configure_settings(script_path: &PathBuf) -> Result<(), String> {
         serde_json::json!({})
     };
 
-    // Save existing statusLine command for chaining (if it's not ours)
-    if let Some(existing) = settings
+    let settings = configured_settings(settings, script_path);
+    let output = serde_json::to_string_pretty(&settings)
+        .map_err(|e| format!("Failed to serialize settings: {}", e))?;
+    backup_existing(&settings_path)?;
+    write_atomic(&settings_path, output.as_bytes(), None)?;
+
+    Ok(())
+}
+
+fn backup_existing(path: &Path) -> Result<(), String> {
+    if path.exists() {
+        let backup = path.with_extension("json.ccrw.bak");
+        std::fs::copy(path, backup)
+            .map_err(|e| format!("Failed to backup settings.json: {}", e))?;
+    }
+    Ok(())
+}
+
+fn write_atomic(path: &Path, content: &[u8], mode: Option<u32>) -> Result<(), String> {
+    let parent = path.parent().ok_or("Cannot find parent directory")?;
+    std::fs::create_dir_all(parent)
+        .map_err(|e| format!("Failed to create parent directory: {}", e))?;
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".ccrw.")
+        .tempfile_in(parent)
+        .map_err(|e| format!("Failed to create temp file: {}", e))?;
+    tmp.write_all(content)
+        .map_err(|e| format!("Failed to write temp file: {}", e))?;
+    tmp.as_file_mut()
+        .sync_all()
+        .map_err(|e| format!("Failed to sync temp file: {}", e))?;
+
+    #[cfg(unix)]
+    if let Some(mode) = mode {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(mode))
+            .map_err(|e| format!("Failed to set temp file permissions: {}", e))?;
+    }
+
+    tmp.persist(path)
+        .map_err(|e| format!("Failed to replace {}: {}", path.display(), e.error))?;
+    if let Ok(dir) = std::fs::File::open(parent) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
+}
+
+fn configured_settings(
+    mut settings: serde_json::Value,
+    script_path: &PathBuf,
+) -> serde_json::Value {
+    let existing_command = settings
         .get("statusLine")
         .and_then(|v| v.get("command"))
         .and_then(|v| v.as_str())
-    {
-        if !existing.contains(HELPER_SCRIPT_FILENAME) {
-            eprintln!(
-                "[statusline] Existing statusLine command will be overridden: {}",
-                existing
-            );
-            // Store the original for potential restoration
-            settings["_ccrw_original_statusline"] = serde_json::Value::String(existing.to_string());
-        }
-    }
+        .map(str::to_string);
+
+    let original_command = settings
+        .get("_ccrw_original_statusline")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .or_else(|| {
+            existing_command
+                .as_deref()
+                .and_then(extract_original_statusline)
+                .map(str::to_string)
+        })
+        .or_else(|| {
+            existing_command
+                .as_deref()
+                .filter(|cmd| !cmd.contains(HELPER_SCRIPT_FILENAME))
+                .map(str::to_string)
+        });
+
+    let command = if let Some(original) = &original_command {
+        settings["_ccrw_original_statusline"] = serde_json::Value::String(original.clone());
+        format!(
+            "CCRW_ORIGINAL_STATUSLINE={} {}",
+            shell_quote(original),
+            shell_quote(&script_path.to_string_lossy())
+        )
+    } else {
+        shell_quote(&script_path.to_string_lossy())
+    };
 
     settings["statusLine"] = serde_json::json!({
         "type": "command",
-        "command": script_path.to_string_lossy()
+        "command": command
     });
 
-    let output = serde_json::to_string_pretty(&settings)
-        .map_err(|e| format!("Failed to serialize settings: {}", e))?;
-    std::fs::write(&settings_path, output)
-        .map_err(|e| format!("Failed to write settings.json: {}", e))?;
+    settings
+}
 
-    Ok(())
+fn extract_original_statusline(command: &str) -> Option<&str> {
+    if !command.contains(HELPER_SCRIPT_FILENAME) {
+        return None;
+    }
+    let prefix = "CCRW_ORIGINAL_STATUSLINE='";
+    let start = command.find(prefix)? + prefix.len();
+    let rest = &command[start..];
+    let end = rest.find("' ")?;
+    Some(&rest[..end])
+}
+
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn configured_settings_preserves_existing_statusline_command() {
+        let script = PathBuf::from("/Users/nico/.claude/ccrw-statusline.sh");
+        let settings = serde_json::json!({
+            "statusLine": {
+                "type": "command",
+                "command": "node custom-statusline.js"
+            }
+        });
+
+        let configured = configured_settings(settings, &script);
+        assert_eq!(
+            configured["_ccrw_original_statusline"].as_str(),
+            Some("node custom-statusline.js")
+        );
+        let command = configured["statusLine"]["command"].as_str().unwrap();
+        assert!(command.contains("CCRW_ORIGINAL_STATUSLINE='node custom-statusline.js'"));
+        assert!(command.contains("/Users/nico/.claude/ccrw-statusline.sh"));
+    }
+
+    #[test]
+    fn configured_settings_is_idempotent_for_ccrw_command() {
+        let script = PathBuf::from("/Users/nico/.claude/ccrw-statusline.sh");
+        let once = configured_settings(
+            serde_json::json!({
+                "statusLine": {
+                    "type": "command",
+                    "command": "node custom-statusline.js"
+                }
+            }),
+            &script,
+        );
+        let twice = configured_settings(once.clone(), &script);
+
+        assert_eq!(once, twice);
+    }
+
+    #[test]
+    fn configured_settings_prefers_saved_original_command_on_reinstall() {
+        let script = PathBuf::from("/Users/nico/.claude/ccrw-statusline.sh");
+        let settings = serde_json::json!({
+            "_ccrw_original_statusline": "printf '%s' \"$input\"",
+            "statusLine": {
+                "type": "command",
+                "command": "CCRW_ORIGINAL_STATUSLINE='printf '\\''%s'\\'' \"$input\"' '/Users/nico/.claude/ccrw-statusline.sh'"
+            }
+        });
+
+        let configured = configured_settings(settings, &script);
+
+        assert_eq!(
+            configured["_ccrw_original_statusline"].as_str(),
+            Some("printf '%s' \"$input\"")
+        );
+    }
+
+    #[test]
+    fn configured_settings_does_not_create_original_when_none_exists() {
+        let script = PathBuf::from("/Users/nico/.claude/ccrw-statusline.sh");
+        let configured = configured_settings(serde_json::json!({}), &script);
+
+        assert!(configured.get("_ccrw_original_statusline").is_none());
+        assert_eq!(
+            configured["statusLine"]["command"].as_str(),
+            Some("'/Users/nico/.claude/ccrw-statusline.sh'")
+        );
+    }
 }

@@ -1034,9 +1034,26 @@ function setVersion(v) {
   document.getElementById('version-label').textContent = 'v' + v;
 }
 
-function showUpdateBanner(version) {
+function showUpdateBanner(info) {
   var banner = document.getElementById('update-banner');
-  document.getElementById('update-text').textContent = 'Update available: v' + version;
+  var btn = document.getElementById('update-btn');
+  var text = document.getElementById('update-text');
+  var version = info && info.version ? info.version : '';
+  var kind = info && info.install_kind ? info.install_kind : 'Unknown';
+  var canApply = kind === 'LooseBinary' || kind === 'Homebrew';
+  var message = 'Update available: v' + version;
+  if (kind === 'AppBundle') {
+    message = 'Update available: v' + version + ' (download latest release)';
+  } else if (kind === 'Unknown') {
+    message = 'Update available: v' + version + ' (manual reinstall required)';
+  } else if (kind === 'Homebrew') {
+    message = 'Update available: v' + version + ' (via Homebrew)';
+  }
+  text.textContent = message;
+  btn.textContent = canApply ? 'Update' : 'Manual';
+  btn.dataset.canApply = canApply ? 'true' : 'false';
+  btn.style.opacity = canApply ? '' : '0.45';
+  btn.style.pointerEvents = canApply ? '' : 'none';
   banner.className = 'update-banner visible';
   // Reset check button state
   var item = document.getElementById('check-update-item');
@@ -1129,11 +1146,26 @@ function toggleTokenDetails() {
 function applyUpdate() {
   var btn = document.getElementById('update-btn');
   var text = document.getElementById('update-text');
+  if (btn.dataset.canApply === 'false') return;
   btn.textContent = 'Updating...';
   btn.style.opacity = '0.6';
   btn.style.pointerEvents = 'none';
   text.textContent = 'Downloading and installing...';
   window.ipc.postMessage('apply_update');
+}
+
+function showUpdateFailed(msg) {
+  var btn = document.getElementById('update-btn');
+  var text = document.getElementById('update-text');
+  btn.textContent = 'Retry';
+  btn.style.opacity = '';
+  btn.style.pointerEvents = '';
+  btn.dataset.canApply = 'true';
+  text.textContent = msg || 'Update failed';
+  requestAnimationFrame(function() {
+    var h = document.querySelector('.popover').scrollHeight;
+    window.ipc.postMessage('resize:' + h);
+  });
 }
 
 function startAuthLogin() {
