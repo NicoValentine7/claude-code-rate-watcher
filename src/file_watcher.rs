@@ -10,8 +10,10 @@ pub enum WatcherMessage {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WatchTargetKind {
     ClaudeProjects,
+    ClaudeRoot,
     CodexSessions,
     CodexArchivedSessions,
+    CodexRoot,
     StatuslineParent,
 }
 
@@ -79,7 +81,10 @@ fn should_forward_statusline_update(event: &Event, statusline_data: Option<&Path
         return false;
     };
 
-    event.paths.iter().any(|path| path == statusline_data)
+    event
+        .paths
+        .iter()
+        .any(|path| path == statusline_data || path.file_name() == statusline_data.file_name())
 }
 
 fn should_forward_session_update(event: &Event) -> bool {
@@ -94,8 +99,19 @@ fn is_jsonl_path(path: &Path) -> bool {
 fn watch_targets(home_dir: &Path, statusline_data: Option<PathBuf>) -> Vec<WatchTarget> {
     let mut targets = Vec::new();
     let projects_dir = home_dir.join(".claude").join("projects");
+    let claude_dir = home_dir.join(".claude");
     let codex_sessions_dir = home_dir.join(".codex").join("sessions");
     let codex_archived_sessions_dir = home_dir.join(".codex").join("archived_sessions");
+    let codex_dir = home_dir.join(".codex");
+
+    if claude_dir.exists() {
+        targets.push(WatchTarget {
+            kind: WatchTargetKind::ClaudeRoot,
+            path: claude_dir.clone(),
+            mode: RecursiveMode::NonRecursive,
+            required: false,
+        });
+    }
 
     if projects_dir.exists() {
         targets.push(WatchTarget {
@@ -115,6 +131,15 @@ fn watch_targets(home_dir: &Path, statusline_data: Option<PathBuf>) -> Vec<Watch
         });
     }
 
+    if codex_dir.exists() {
+        targets.push(WatchTarget {
+            kind: WatchTargetKind::CodexRoot,
+            path: codex_dir,
+            mode: RecursiveMode::NonRecursive,
+            required: false,
+        });
+    }
+
     if codex_archived_sessions_dir.exists() {
         targets.push(WatchTarget {
             kind: WatchTargetKind::CodexArchivedSessions,
@@ -127,12 +152,15 @@ fn watch_targets(home_dir: &Path, statusline_data: Option<PathBuf>) -> Vec<Watch
     if let Some(sl_path) = statusline_data {
         if let Some(parent) = sl_path.parent() {
             if parent.exists() {
-                targets.push(WatchTarget {
-                    kind: WatchTargetKind::StatuslineParent,
-                    path: parent.to_path_buf(),
-                    mode: RecursiveMode::NonRecursive,
-                    required: false,
-                });
+                let parent_path = parent.to_path_buf();
+                if !targets.iter().any(|target| target.path == parent_path) {
+                    targets.push(WatchTarget {
+                        kind: WatchTargetKind::StatuslineParent,
+                        path: parent_path,
+                        mode: RecursiveMode::NonRecursive,
+                        required: false,
+                    });
+                }
             }
         }
     }
@@ -159,6 +187,13 @@ mod tests {
 
         assert_target(
             &targets,
+            WatchTargetKind::ClaudeRoot,
+            &root.join(".claude"),
+            RecursiveMode::NonRecursive,
+            false,
+        );
+        assert_target(
+            &targets,
             WatchTargetKind::ClaudeProjects,
             &claude_projects,
             RecursiveMode::Recursive,
@@ -180,12 +215,11 @@ mod tests {
         );
         assert_target(
             &targets,
-            WatchTargetKind::StatuslineParent,
-            &root.join(".claude"),
+            WatchTargetKind::CodexRoot,
+            &root.join(".codex"),
             RecursiveMode::NonRecursive,
             false,
         );
-
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -196,11 +230,20 @@ mod tests {
 
         let targets = watch_targets(&root, None);
 
-        assert_eq!(targets.len(), 1);
-        assert_eq!(targets[0].kind, WatchTargetKind::CodexSessions);
-        assert_eq!(targets[0].path, root.join(".codex").join("sessions"));
-        assert!(matches!(targets[0].mode, RecursiveMode::Recursive));
-        assert!(targets[0].required);
+        assert_target(
+            &targets,
+            WatchTargetKind::CodexSessions,
+            &root.join(".codex").join("sessions"),
+            RecursiveMode::Recursive,
+            true,
+        );
+        assert_target(
+            &targets,
+            WatchTargetKind::CodexRoot,
+            &root.join(".codex"),
+            RecursiveMode::NonRecursive,
+            false,
+        );
 
         let _ = std::fs::remove_dir_all(root);
     }
@@ -225,6 +268,18 @@ mod tests {
 
         assert!(is_change_event(&event.kind));
         assert!(!should_forward_session_update(&event));
+    }
+
+    #[test]
+    fn forwards_statusline_atomic_rename_events() {
+        let statusline = PathBuf::from("/tmp/ccrw-rate-data.json");
+        let event = Event::new(EventKind::Modify(notify::event::ModifyKind::Name(
+            notify::event::RenameMode::Both,
+        )))
+        .add_path(PathBuf::from("/tmp/.ccrw-rate-data.json.tmp"))
+        .add_path(statusline.clone());
+
+        assert!(should_forward_statusline_update(&event, Some(&statusline)));
     }
 
     fn assert_target(

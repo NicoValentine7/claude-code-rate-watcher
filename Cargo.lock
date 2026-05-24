@@ -361,6 +361,7 @@ dependencies = [
  "serde_json",
  "tao",
  "tar",
+ "tempfile",
  "tray-icon",
  "ureq",
  "wry",
