@@ -77,13 +77,14 @@ jobs:
 
           sed -i '' "s|url \".*\"|url \"https://github.com/NicoValentine7/claude-code-rate-watcher/releases/download/v${VERSION}/claude-code-rate-watcher-macos-universal.tar.gz\"|" Formula/claude-code-rate-watcher.rb
           sed -i '' "s|sha256 \".*\"|sha256 \"${SHA256}\"|" Formula/claude-code-rate-watcher.rb
-          sed -i '' "s|version \".*\"|version \"${VERSION}\"|" Formula/claude-code-rate-watcher.rb
+          sed -i '' '/^[[:space:]]*version ".*"$/d' Formula/claude-code-rate-watcher.rb
 
           ruby -c Formula/claude-code-rate-watcher.rb
-          grep -F "version \"${VERSION}\"" Formula/claude-code-rate-watcher.rb
           grep -F "sha256 \"${SHA256}\"" Formula/claude-code-rate-watcher.rb
           grep -F "releases/download/v${VERSION}/claude-code-rate-watcher-macos-universal.tar.gz" Formula/claude-code-rate-watcher.rb
-          brew audit --formula Formula/claude-code-rate-watcher.rb
+          brew untap NicoValentine7/tap >/dev/null 2>&1 || true
+          brew tap NicoValentine7/tap "$PWD"
+          brew audit --formula --tap NicoValentine7/tap claude-code-rate-watcher
 
           if [ -n "${HOMEBREW_TAP_TOKEN}" ] && grep -R -q --fixed-strings "${HOMEBREW_TAP_TOKEN}" Formula/claude-code-rate-watcher.rb; then
             echo "::error::Homebrew token was written into the formula."
