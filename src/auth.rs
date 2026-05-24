@@ -112,7 +112,7 @@ pub fn refresh_token() -> Result<String, String> {
     let mut response = agent
         .post(OAUTH_TOKEN_URL)
         .header("Content-Type", "application/json")
-        .send_json(&serde_json::json!({
+        .send_json(serde_json::json!({
             "grant_type": "refresh_token",
             "refresh_token": refresh_tok,
             "client_id": OAUTH_CLIENT_ID,

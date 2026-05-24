@@ -20,6 +20,7 @@ fn acquire_at(lock_path: PathBuf) -> Result<Option<SingleInstanceGuard>, String>
         .create(true)
         .read(true)
         .write(true)
+        .truncate(false)
         .open(&lock_path)
         .map_err(|e| format!("open lock file failed: {}", e))?;
 

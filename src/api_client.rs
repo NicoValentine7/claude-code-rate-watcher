@@ -209,10 +209,10 @@ impl ApiPoller {
     pub fn force_poll(&self) -> bool {
         {
             let last = self.last_manual_refresh.lock().unwrap();
-            if let Some(t) = *last {
-                if t.elapsed() < MANUAL_REFRESH_COOLDOWN {
-                    return false;
-                }
+            if let Some(t) = *last
+                && t.elapsed() < MANUAL_REFRESH_COOLDOWN
+            {
+                return false;
             }
         }
 
@@ -257,10 +257,10 @@ impl ApiPoller {
         {
             let last = self.last_fetch.lock().unwrap();
             let ttl = *self.cache_ttl.lock().unwrap();
-            if let Some(t) = *last {
-                if t.elapsed() < ttl {
-                    return;
-                }
+            if let Some(t) = *last
+                && t.elapsed() < ttl
+            {
+                return;
             }
         }
 
@@ -277,28 +277,28 @@ impl ApiPoller {
         };
 
         // Check if token is expired before making API calls
-        if let AuthCredential::Bearer(_) = &credential {
-            if self.credentials.is_token_expired() {
-                eprintln!("[api] Token expired, attempting refresh...");
-                match self.credentials.refresh_token() {
-                    Ok(_) => {
-                        eprintln!("[api] Token refreshed, retrying with new credential");
-                        // Re-read credential after refresh
-                        if let Some(new_cred) = self.credentials.get_credential() {
-                            self.try_fetch(&new_cred);
-                            return;
-                        }
-                    }
-                    Err(e) => {
-                        eprintln!("[api] Token refresh failed: {}", e);
-                        let mut data = self.data.lock().unwrap();
-                        data.auth_missing = true;
-                        data.is_live = false;
-                        data.error_message = Some("Token refresh failed".into());
-                        data.error_detail = Some(e);
-                        data.retry_count += 1;
+        if let AuthCredential::Bearer(_) = &credential
+            && self.credentials.is_token_expired()
+        {
+            eprintln!("[api] Token expired, attempting refresh...");
+            match self.credentials.refresh_token() {
+                Ok(_) => {
+                    eprintln!("[api] Token refreshed, retrying with new credential");
+                    // Re-read credential after refresh
+                    if let Some(new_cred) = self.credentials.get_credential() {
+                        self.try_fetch(&new_cred);
                         return;
                     }
+                }
+                Err(e) => {
+                    eprintln!("[api] Token refresh failed: {}", e);
+                    let mut data = self.data.lock().unwrap();
+                    data.auth_missing = true;
+                    data.is_live = false;
+                    data.error_message = Some("Token refresh failed".into());
+                    data.error_detail = Some(e);
+                    data.retry_count += 1;
+                    return;
                 }
             }
         }
@@ -336,15 +336,14 @@ impl ApiPoller {
 
                 if err.is_auth_error {
                     // Try refresh and retry once
-                    if matches!(&effective_credential, AuthCredential::Bearer(_)) {
-                        if self.credentials.refresh_token().is_ok() {
-                            if let Some(new_cred) = self.credentials.get_credential() {
-                                effective_credential = new_cred.clone();
-                                if let Ok(result) = self.http.usage(&new_cred) {
-                                    self.store_success(result, ClaudeDataSource::Api);
-                                    return;
-                                }
-                            }
+                    if matches!(&effective_credential, AuthCredential::Bearer(_))
+                        && self.credentials.refresh_token().is_ok()
+                        && let Some(new_cred) = self.credentials.get_credential()
+                    {
+                        effective_credential = new_cred.clone();
+                        if let Ok(result) = self.http.usage(&new_cred) {
+                            self.store_success(result, ClaudeDataSource::Api);
+                            return;
                         }
                     }
                 }
@@ -360,11 +359,11 @@ impl ApiPoller {
                         if self.credentials.refresh_session_status() {
                             eprintln!("[api] `claude auth status` succeeded, retrying API call...");
                             // Re-read credential and retry immediately
-                            if let Some(new_cred) = self.credentials.get_credential() {
-                                if let Ok(result) = self.http.usage(&new_cred) {
-                                    self.store_success(result, ClaudeDataSource::Api);
-                                    return;
-                                }
+                            if let Some(new_cred) = self.credentials.get_credential()
+                                && let Ok(result) = self.http.usage(&new_cred)
+                            {
+                                self.store_success(result, ClaudeDataSource::Api);
+                                return;
                             }
                             eprintln!("[api] Retry after `claude auth status` still failed");
                         } else {
@@ -394,7 +393,6 @@ impl ApiPoller {
             match self.http.haiku_probe(token) {
                 Ok(result) => {
                     self.store_success(result, ClaudeDataSource::Api);
-                    return;
                 }
                 Err(err) => {
                     eprintln!("[api] Haiku probe failed: {} — {}", err.message, err.detail);
@@ -405,11 +403,10 @@ impl ApiPoller {
                             Ok(_) => {
                                 if let Some(AuthCredential::Bearer(new_token)) =
                                     self.credentials.get_credential()
+                                    && let Ok(result) = self.http.haiku_probe(&new_token)
                                 {
-                                    if let Ok(result) = self.http.haiku_probe(&new_token) {
-                                        self.store_success(result, ClaudeDataSource::Api);
-                                        return;
-                                    }
+                                    self.store_success(result, ClaudeDataSource::Api);
+                                    return;
                                 }
                             }
                             Err(e) => {
@@ -520,7 +517,7 @@ fn try_haiku_probe(bearer_token: &str) -> Result<ApiRateLimitData, ApiError> {
         .header("User-Agent", USER_AGENT)
         .header("anthropic-beta", "oauth-2025-04-20")
         .header("anthropic-version", "2023-06-01")
-        .send_json(&serde_json::json!({
+        .send_json(serde_json::json!({
             "model": "claude-haiku-4-5-20251001",
             "max_tokens": 1,
             "messages": [{"role": "user", "content": "h"}]

@@ -38,14 +38,14 @@ pub fn ensure_app_bundle() {
     let version = env!("CARGO_PKG_VERSION");
 
     // Check if .app already exists with current version and binary
-    if plist_path.exists() && executable_path.exists() {
-        if let Ok(content) = fs::read_to_string(&plist_path) {
-            if content.contains(&format!("<string>{}</string>", version)) {
-                // Check if the copied binary is byte-for-byte current.
-                if files_equal(&current_bin, &executable_path).unwrap_or(false) {
-                    return; // Already up to date
-                }
-            }
+    if plist_path.exists()
+        && executable_path.exists()
+        && let Ok(content) = fs::read_to_string(&plist_path)
+        && content.contains(&format!("<string>{}</string>", version))
+    {
+        // Check if the copied binary is byte-for-byte current.
+        if files_equal(&current_bin, &executable_path).unwrap_or(false) {
+            return; // Already up to date
         }
     }
 

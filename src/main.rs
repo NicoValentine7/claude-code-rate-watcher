@@ -248,10 +248,10 @@ fn main() {
     let autolaunch_enabled = autolaunch::is_enabled();
     let _ = webview.evaluate_script(&format!("setAutoLaunch({})", autolaunch_enabled));
     // Always install statusline integration (no toggle needed)
-    if !statusline::is_installed() {
-        if let Err(e) = statusline::install() {
-            eprintln!("[statusline] Auto-install failed: {}", e);
-        }
+    if !statusline::is_installed()
+        && let Err(e) = statusline::install()
+    {
+        eprintln!("[statusline] Auto-install failed: {}", e);
     }
     let mut pending_file_refresh = DebouncedRefresh::new(FILE_CHANGE_DEBOUNCE_INTERVAL);
 
@@ -422,7 +422,7 @@ fn main() {
             }
 
             Event::UserEvent(AppEvent::Resize(height)) => {
-                let clamped = height.max(100.0).min(600.0);
+                let clamped = height.clamp(100.0, 600.0);
                 window.set_inner_size(LogicalSize::new(POPOVER_WIDTH, clamped));
             }
 
