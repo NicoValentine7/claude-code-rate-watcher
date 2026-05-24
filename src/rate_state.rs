@@ -41,6 +41,7 @@ impl SourceSnapshot {
     }
 }
 
+#[cfg(test)]
 pub fn menu_bar_summary(
     api_data: &api_client::ApiRateLimitData,
     codex_data: Option<&codex_rate::CodexRateLimitData>,
@@ -200,6 +201,7 @@ fn best_live_summary(snapshots: &[SourceSnapshot]) -> Option<MenuBarSummary> {
     }
 }
 
+#[cfg(test)]
 fn claude_snapshot(api_data: &api_client::ApiRateLimitData) -> SourceSnapshot {
     let freshness = if api_data.auth_missing || api_data.five_hour_percent.is_none() {
         Freshness::Missing
@@ -222,6 +224,7 @@ fn claude_snapshot(api_data: &api_client::ApiRateLimitData) -> SourceSnapshot {
     }
 }
 
+#[cfg(test)]
 fn codex_snapshot(codex_data: Option<&codex_rate::CodexRateLimitData>) -> SourceSnapshot {
     match codex_data {
         Some(data) if data.five_hour_percent.is_some() && data.is_live => SourceSnapshot {
@@ -247,6 +250,7 @@ fn codex_snapshot(codex_data: Option<&codex_rate::CodexRateLimitData>) -> Source
     }
 }
 
+#[cfg(test)]
 fn stale_or_missing_summary(claude: &SourceSnapshot, codex: &SourceSnapshot) -> MenuBarSummary {
     stale_or_missing_summary_from_snapshots(&[claude.clone(), codex.clone()])
 }
