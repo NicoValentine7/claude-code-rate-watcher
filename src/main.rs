@@ -3,6 +3,7 @@ mod app_bundle;
 mod auth;
 mod autolaunch;
 mod codex_rate;
+mod config;
 mod file_watcher;
 mod icon;
 mod notification;
@@ -34,6 +35,7 @@ enum AppEvent {
     Resize(f64),
     AuthLoginFailed(String),
     ManualRefresh,
+    ToggleWindow(String),
 }
 
 const FILE_CHANGE_DEBOUNCE_INTERVAL: Duration = Duration::from_millis(250);
@@ -135,6 +137,10 @@ fn main() {
                 "toggle_launch_at_login" => {
                     let _ = autolaunch::toggle();
                 }
+                msg if msg.starts_with("toggle_window:") => {
+                    let key = msg["toggle_window:".len()..].to_string();
+                    let _ = proxy_ipc.send_event(AppEvent::ToggleWindow(key));
+                }
                 msg if msg.starts_with("resize:") => {
                     if let Ok(h) = msg[7..].parse::<f64>() {
                         let _ = proxy_ipc.send_event(AppEvent::Resize(h));
@@ -230,8 +236,9 @@ fn main() {
 
     // --- Initial data load ---
     let mut codex_cache = codex_rate::CodexRateCache::default();
+    let mut visible = config::load().visible;
     let api_data = api_poller.get_data();
-    render_rate_state(&webview, &tray_app, &mut codex_cache, &api_data);
+    render_rate_state(&webview, &tray_app, &mut codex_cache, &api_data, visible);
     // Set version in UI
     let _ = webview.evaluate_script(&format!("setVersion('{}')", env!("CARGO_PKG_VERSION")));
     // Enable auto-launch by default on first run
@@ -316,7 +323,8 @@ fn main() {
             refresh_statusline(&api_poller);
             api_poller.poll();
             let api_data = api_poller.get_data();
-            let effective_pct = render_rate_state(&webview, &tray_app, &mut codex_cache, &api_data);
+            let effective_pct =
+                render_rate_state(&webview, &tray_app, &mut codex_cache, &api_data, visible);
             notifier.check_and_notify(effective_pct);
         }
 
@@ -340,7 +348,7 @@ fn main() {
                 // Force immediate refresh when opening popover
                 api_poller.poll();
                 let api_data = api_poller.get_data();
-                render_rate_state(&webview, &tray_app, &mut codex_cache, &api_data);
+                render_rate_state(&webview, &tray_app, &mut codex_cache, &api_data, visible);
             } else {
                 window.set_visible(false);
             }
@@ -362,13 +370,13 @@ fn main() {
                 if let Some(data) = statusline::read_rate_data() {
                     api_poller.set_statusline_data(data.clone());
                     let effective_pct =
-                        render_rate_state(&webview, &tray_app, &mut codex_cache, &data);
+                        render_rate_state(&webview, &tray_app, &mut codex_cache, &data, visible);
                     notifier.check_and_notify(effective_pct);
                 } else {
                     api_poller.clear_statusline();
                     api_poller.poll();
                     let api_data = api_poller.get_data();
-                    render_rate_state(&webview, &tray_app, &mut codex_cache, &api_data);
+                    render_rate_state(&webview, &tray_app, &mut codex_cache, &api_data, visible);
                 }
             }
 
@@ -380,13 +388,13 @@ fn main() {
                 refresh_statusline(&api_poller);
                 api_poller.poll();
                 let api_data = api_poller.get_data();
-                render_rate_state(&webview, &tray_app, &mut codex_cache, &api_data);
+                render_rate_state(&webview, &tray_app, &mut codex_cache, &api_data, visible);
             }
 
             Event::UserEvent(AppEvent::CodexRefreshTick) => {
                 let api_data = api_poller.get_data();
                 let effective_pct =
-                    render_rate_state(&webview, &tray_app, &mut codex_cache, &api_data);
+                    render_rate_state(&webview, &tray_app, &mut codex_cache, &api_data, visible);
                 notifier.check_and_notify(effective_pct);
             }
 
@@ -394,13 +402,22 @@ fn main() {
                 codex_cache.invalidate();
                 let api_called = api_poller.force_poll();
                 let api_data = api_poller.get_data();
-                render_rate_state(&webview, &tray_app, &mut codex_cache, &api_data);
+                render_rate_state(&webview, &tray_app, &mut codex_cache, &api_data, visible);
                 if api_called {
                     let _ = webview.evaluate_script("setRefreshResult(true)");
                 } else {
                     let remaining = api_poller.get_cooldown_remaining().unwrap_or(0);
                     let _ =
                         webview.evaluate_script(&format!("setRefreshResult(false, {})", remaining));
+                }
+            }
+
+            Event::UserEvent(AppEvent::ToggleWindow(ref key)) => {
+                if let Some(next) = visible.toggled(key) {
+                    visible = next;
+                    config::save(&config::Config { visible });
+                    let api_data = api_poller.get_data();
+                    render_rate_state(&webview, &tray_app, &mut codex_cache, &api_data, visible);
                 }
             }
 
@@ -453,11 +470,12 @@ fn render_rate_state(
     tray_app: &tray::TrayApp,
     codex_cache: &mut codex_rate::CodexRateCache,
     api_data: &api_client::ApiRateLimitData,
+    visible: config::VisibleWindows,
 ) -> u32 {
     let codex_data = codex_cache.load_latest();
-    let menu_bar = rate_state::menu_bar_summary(api_data, codex_data.as_ref());
+    let menu_bar = rate_state::menu_bar_summary_for_visible(api_data, codex_data.as_ref(), visible);
     tray_app.update_percent(menu_bar.percent);
-    push_to_webview(webview, api_data, codex_data.as_ref(), &menu_bar);
+    push_to_webview(webview, api_data, codex_data.as_ref(), &menu_bar, visible);
     menu_bar.percent
 }
 
@@ -494,6 +512,7 @@ struct DashboardPayload<'a> {
     claude: &'a api_client::ApiRateLimitData,
     codex: Option<&'a codex_rate::CodexRateLimitData>,
     menu_bar: &'a rate_state::MenuBarSummary,
+    visible: config::VisibleWindows,
 }
 
 fn push_to_webview(
@@ -501,11 +520,13 @@ fn push_to_webview(
     api_data: &api_client::ApiRateLimitData,
     codex_data: Option<&codex_rate::CodexRateLimitData>,
     menu_bar: &rate_state::MenuBarSummary,
+    visible: config::VisibleWindows,
 ) {
     let payload = DashboardPayload {
         claude: api_data,
         codex: codex_data,
         menu_bar,
+        visible,
     };
 
     if let Ok(json) = serde_json::to_string(&payload) {

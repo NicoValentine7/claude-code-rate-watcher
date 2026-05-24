@@ -458,6 +458,15 @@
     margin: 4px 0;
   }
 
+  .settings-section-label {
+    font-size: 10px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.4px;
+    color: rgba(255, 255, 255, 0.32);
+    padding: 5px 12px 2px;
+  }
+
   .settings-check {
     font-size: 13px;
     opacity: 0;
@@ -622,7 +631,7 @@
       </div>
 
       <div id="claude-block">
-        <div class="section">
+        <div class="section" id="sec-claude_5h">
           <div class="section-header">
             <span class="section-icon">&#x23F1;</span>
             <span class="section-label">Claude Code · 5-Hour Window</span>
@@ -634,7 +643,7 @@
           <div class="reset-text" id="reset-text">No active session</div>
         </div>
 
-        <div class="section">
+        <div class="section" id="sec-claude_week">
           <div class="section-header">
             <span class="section-icon">&#x1F4C5;</span>
             <span class="section-label">Claude Code · Weekly Limit</span>
@@ -651,7 +660,7 @@
       </div>
 
       <div id="codex-block" style="display:none">
-        <div class="section">
+        <div class="section" id="sec-codex_5h">
           <div class="section-header">
             <span class="section-icon">&#x23F1;</span>
             <span class="section-label">Codex · 5-Hour Window</span>
@@ -663,7 +672,7 @@
           <div class="reset-text" id="codex-reset-text">No active session</div>
         </div>
 
-        <div class="section">
+        <div class="section" id="sec-codex_week">
           <div class="section-header">
             <span class="section-icon">&#x1F4C5;</span>
             <span class="section-label">Codex · Weekly Limit</span>
@@ -690,6 +699,25 @@
       </button>
       <div class="settings-menu">
         <button class="settings-item link" onclick="window.ipc.postMessage('open_usage')">View Usage Dashboard <span class="external-icon">&#x2197;</span></button>
+        <div class="settings-sep"></div>
+        <div class="settings-section-label">Display</div>
+        <button class="settings-item" onclick="toggleWindow('claude_5h')">
+          <span>Claude Code · 5h</span>
+          <span class="settings-check" id="vis-claude_5h-check">&#x2713;</span>
+        </button>
+        <button class="settings-item" onclick="toggleWindow('claude_week')">
+          <span>Claude Code · Weekly</span>
+          <span class="settings-check" id="vis-claude_week-check">&#x2713;</span>
+        </button>
+        <button class="settings-item" onclick="toggleWindow('codex_5h')">
+          <span>Codex · 5h</span>
+          <span class="settings-check" id="vis-codex_5h-check">&#x2713;</span>
+        </button>
+        <button class="settings-item" onclick="toggleWindow('codex_week')">
+          <span>Codex · Weekly</span>
+          <span class="settings-check" id="vis-codex_week-check">&#x2713;</span>
+        </button>
+        <div class="settings-sep"></div>
         <button class="settings-item" id="check-update-item" onclick="checkForUpdates()">Check for Updates</button>
         <div class="settings-sep"></div>
         <button class="settings-item" id="autolaunch-item" onclick="toggleAutoLaunch()">
@@ -756,11 +784,57 @@ function renderRateData(prefix, d) {
   document.getElementById(prefix + 'weekly-tokens-text').textContent = '';
 }
 
+var _lastPayload = null;
+var _visible = { claude_5h: true, claude_week: true, codex_5h: true, codex_week: true };
+var WINDOW_KEYS = ['claude_5h', 'claude_week', 'codex_5h', 'codex_week'];
+
+function updateVisibleChecks() {
+  WINDOW_KEYS.forEach(function(k) {
+    var el = document.getElementById('vis-' + k + '-check');
+    if (el) el.className = _visible[k] ? 'settings-check on' : 'settings-check';
+  });
+}
+
+function toggleWindow(key) {
+  _visible[key] = !_visible[key];
+  if (_lastPayload) {
+    _lastPayload.visible = _visible;
+    updateData(_lastPayload);
+  } else {
+    updateVisibleChecks();
+  }
+  window.ipc.postMessage('toggle_window:' + key);
+}
+
+function setSectionVisible(id, show) {
+  var el = document.getElementById(id);
+  if (el) el.style.display = show ? '' : 'none';
+}
+
+// Drop the top border on the first visible section of a block so a hidden
+// leading section never leaves a stray divider line.
+function normalizeBorders(blockId) {
+  var block = document.getElementById(blockId);
+  if (!block) return;
+  var first = true;
+  block.querySelectorAll('.section').forEach(function(sec) {
+    if (sec.style.display === 'none') return;
+    sec.style.borderTop = first ? 'none' : '';
+    first = false;
+  });
+}
+
 function updateData(payload) {
+  _lastPayload = payload;
   var d = payload.claude || payload;
   var codex = payload.codex || null;
-  var hasClaude = hasRateData(d) && !d.auth_missing;
-  var hasCodex = hasRateData(codex);
+  if (payload.visible) _visible = payload.visible;
+  updateVisibleChecks();
+
+  var wantClaude = _visible.claude_5h || _visible.claude_week;
+  var wantCodex = _visible.codex_5h || _visible.codex_week;
+  var hasClaude = hasRateData(d) && !d.auth_missing && wantClaude;
+  var hasCodex = hasRateData(codex) && wantCodex;
 
   var authSection = document.getElementById('auth-section');
   var connectingSection = document.getElementById('connecting-section');
@@ -772,8 +846,8 @@ function updateData(payload) {
   var claudeBlock = document.getElementById('claude-block');
   var codexBlock = document.getElementById('codex-block');
 
-  // State 1: Auth missing → show login prompt
-  if (d.auth_missing && !hasCodex) {
+  // State 1: Auth missing → show login prompt (skip when Claude is not the selected source)
+  if (wantClaude && d.auth_missing && !hasCodex) {
     authSection.className = 'auth-required visible';
     connectingSection.className = 'connecting-state';
     usageSection.style.display = 'none';
@@ -791,7 +865,8 @@ function updateData(payload) {
   }
 
   // State 2: Not live — but may have cached data from last success
-  if (!d.is_live) {
+  // (skip entirely when Claude is not the selected source)
+  if (wantClaude && !d.is_live) {
     if (!hasClaude && !hasCodex) {
       // No cached data at all → show connecting spinner
       authSection.className = 'auth-required';
@@ -867,6 +942,32 @@ function updateData(payload) {
     srcBadge.style.display = '';
   }
 
+  // State 2.5: Selected source has no data yet → show a waiting spinner
+  if (!hasClaude && !hasCodex) {
+    authSection.className = 'auth-required';
+    connectingSection.className = 'connecting-state visible';
+    usageSection.style.display = 'none';
+    menuSource.style.display = 'none';
+    document.querySelector('.connecting-spinner').textContent = '📡';
+    document.querySelector('.connecting-text').textContent =
+      (!wantClaude && !wantCodex) ? 'No windows selected'
+      : (!wantClaude) ? 'Waiting for Codex data...'
+      : (!wantCodex) ? 'Connecting to Claude Code...'
+      : 'Connecting...';
+    document.getElementById('error-message').style.display = 'none';
+    document.getElementById('error-toggle').style.display = 'none';
+    document.getElementById('relogin-btn').style.display = 'none';
+    document.getElementById('relogin-hint').style.display = 'none';
+    srcBadge.textContent = '...';
+    srcBadge.className = 'badge connecting';
+    srcBadge.style.display = '';
+    requestAnimationFrame(function() {
+      var h = document.querySelector('.popover').scrollHeight;
+      window.ipc.postMessage('resize:' + h);
+    });
+    return;
+  }
+
   // State 3: Live or stale-with-cached data
   authSection.className = 'auth-required';
   connectingSection.className = 'connecting-state';
@@ -881,6 +982,13 @@ function updateData(payload) {
     renderRateData('codex-', codex);
   }
 
+  setSectionVisible('sec-claude_5h', hasClaude && _visible.claude_5h);
+  setSectionVisible('sec-claude_week', hasClaude && _visible.claude_week);
+  setSectionVisible('sec-codex_5h', hasCodex && _visible.codex_5h);
+  setSectionVisible('sec-codex_week', hasCodex && _visible.codex_week);
+  normalizeBorders('claude-block');
+  normalizeBorders('codex-block');
+
   if (payload.menu_bar && payload.menu_bar.source !== 'none') {
     var menuPct = payload.menu_bar.percent || 0;
     menuSource.style.display = 'flex';
@@ -890,10 +998,11 @@ function updateData(payload) {
     menuSource.style.display = 'none';
   }
 
-  if (d.is_live && hasCodex) {
+  var claudeLive = hasClaude && d.is_live;
+  if (claudeLive && hasCodex) {
     srcBadge.textContent = 'Live+Codex';
     srcBadge.className = 'badge live';
-  } else if (d.is_live) {
+  } else if (claudeLive) {
     srcBadge.textContent = 'Live';
     srcBadge.className = 'badge live';
   } else if (hasCodex) {
