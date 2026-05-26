@@ -101,6 +101,9 @@ impl RateLimitHttpClient for UreqRateLimitHttpClient {
 /// Shared state for API rate limit data with caching.
 #[derive(Clone)]
 pub struct ApiPoller {
+    // Lock ordering: clear_statusline and try_fetch hold `data` while briefly
+    // taking `last_fetch`/`cache_ttl`. Always acquire `data` first and the
+    // others afterward (never the reverse) to keep the poller deadlock-free.
     data: Arc<Mutex<ApiRateLimitData>>,
     /// Last successfully fetched data (kept across errors for fallback display)
     last_good: Arc<Mutex<Option<ApiRateLimitData>>>,
