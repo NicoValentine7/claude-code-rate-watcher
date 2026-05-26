@@ -1,14 +1,19 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::os::fd::AsRawFd;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub struct SingleInstanceGuard {
     _lock_file: File,
 }
 
 pub fn acquire() -> Result<Option<SingleInstanceGuard>, String> {
-    acquire_at(lock_path())
+    let guard = acquire_at(lock_path())?;
+    if guard.is_some() {
+        // Only reap a legacy instance once we actually hold the new lock.
+        terminate_legacy_instance(&legacy_pid_path());
+    }
+    Ok(guard)
 }
 
 fn acquire_at(lock_path: PathBuf) -> Result<Option<SingleInstanceGuard>, String> {
@@ -48,6 +53,44 @@ fn lock_path() -> PathBuf {
         .join("ccrw.lock")
 }
 
+/// Path used by the legacy (<=0.13.3) pid-file single-instance guard.
+fn legacy_pid_path() -> PathBuf {
+    dirs::cache_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("ccrw.pid")
+}
+
+/// Terminate a legacy (<=0.13.3) instance that relied on the old pid-file guard.
+///
+/// The pre-flock guard wrote its PID to `~/Library/Caches/ccrw.pid` and never
+/// took the flock lock, so a new (flock-based) instance cannot detect it via the
+/// lock alone. Without this, upgrading from the pid-file era leaves both the old
+/// and new processes running with two menu bar icons (issue #21). We only reap it
+/// after we hold the new lock, and we never signal our own PID.
+fn terminate_legacy_instance(pid_path: &Path) {
+    let Ok(content) = fs::read_to_string(pid_path) else {
+        return;
+    };
+    let Ok(pid) = content.trim().parse::<i32>() else {
+        // Unparseable pid file: clean up the stale artifact and move on.
+        let _ = fs::remove_file(pid_path);
+        return;
+    };
+    let my_pid = std::process::id() as i32;
+    if pid <= 0 || pid == my_pid {
+        return;
+    }
+    // SAFETY: `kill(pid, 0)` only probes for the process's existence and
+    // `SIGTERM` requests a graceful exit. Neither call has memory-safety
+    // implications.
+    unsafe {
+        if libc::kill(pid, 0) == 0 {
+            libc::kill(pid, libc::SIGTERM);
+        }
+    }
+    let _ = fs::remove_file(pid_path);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -75,5 +118,46 @@ mod tests {
 
     fn test_lock_path(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!("ccrw-{}-{}.lock", name, std::process::id()))
+    }
+
+    #[test]
+    fn terminate_legacy_instance_removes_stale_pid_file() {
+        let path =
+            std::env::temp_dir().join(format!("ccrw-legacy-stale-{}.pid", std::process::id()));
+        // 2147483646 is a valid i32 PID that is effectively never alive.
+        std::fs::write(&path, "2147483646\n").unwrap();
+
+        terminate_legacy_instance(&path);
+
+        assert!(!path.exists(), "stale legacy pid file should be removed");
+    }
+
+    #[test]
+    fn terminate_legacy_instance_never_targets_self() {
+        let path =
+            std::env::temp_dir().join(format!("ccrw-legacy-self-{}.pid", std::process::id()));
+        std::fs::write(&path, std::process::id().to_string()).unwrap();
+
+        terminate_legacy_instance(&path);
+
+        assert!(path.exists(), "own pid must be left untouched");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn terminate_legacy_instance_tolerates_missing_and_garbage() {
+        let missing =
+            std::env::temp_dir().join(format!("ccrw-legacy-missing-{}.pid", std::process::id()));
+        let _ = std::fs::remove_file(&missing);
+        terminate_legacy_instance(&missing); // must not panic
+
+        let garbage =
+            std::env::temp_dir().join(format!("ccrw-legacy-garbage-{}.pid", std::process::id()));
+        std::fs::write(&garbage, "not-a-pid").unwrap();
+        terminate_legacy_instance(&garbage);
+        assert!(
+            !garbage.exists(),
+            "unparseable legacy pid file should be removed"
+        );
     }
 }
