@@ -242,7 +242,7 @@ fn main() {
     // --- API poller (fetches real rate limit data) ---
     let api_poller = api_client::ApiPoller::new();
     // Install/update statusline integration before deciding whether API fallback is needed.
-    let statusline_ready = ensure_statusline_installed();
+    ensure_statusline_installed();
     let initial_statusline_loaded = refresh_statusline(&api_poller);
 
     // --- Initial data load ---
@@ -326,11 +326,7 @@ fn main() {
         }
     });
 
-    if should_request_api_refresh(
-        api_direct_read_enabled,
-        statusline_ready,
-        initial_statusline_loaded,
-    ) {
+    if should_request_api_refresh(api_direct_read_enabled, initial_statusline_loaded) {
         request_api_refresh(&api_poller, &proxy, &mut api_refresh_in_flight);
     }
 
@@ -356,11 +352,7 @@ fn main() {
                 api_direct_read_enabled,
             );
             notifier.check_and_notify(effective_pct);
-            if should_request_api_refresh(
-                api_direct_read_enabled,
-                statusline_ready,
-                statusline_loaded,
-            ) {
+            if should_request_api_refresh(api_direct_read_enabled, statusline_loaded) {
                 request_api_refresh(&api_poller, &proxy, &mut api_refresh_in_flight);
             }
         }
@@ -385,11 +377,7 @@ fn main() {
                 // Keep the popover responsive: open immediately, then refresh data off the UI thread.
                 if refresh_statusline(&api_poller) {
                     let _ = proxy.send_event(AppEvent::ApiRefreshComplete);
-                } else if should_request_api_refresh(
-                    api_direct_read_enabled,
-                    statusline_ready,
-                    false,
-                ) {
+                } else if should_request_api_refresh(api_direct_read_enabled, false) {
                     request_api_refresh(&api_poller, &proxy, &mut api_refresh_in_flight);
                 }
             } else {
@@ -432,8 +420,7 @@ fn main() {
                         visible,
                         api_direct_read_enabled,
                     );
-                    if should_request_api_refresh(api_direct_read_enabled, statusline_ready, false)
-                    {
+                    if should_request_api_refresh(api_direct_read_enabled, false) {
                         request_api_refresh(&api_poller, &proxy, &mut api_refresh_in_flight);
                     }
                 }
@@ -454,11 +441,7 @@ fn main() {
                     visible,
                     api_direct_read_enabled,
                 );
-                if should_request_api_refresh(
-                    api_direct_read_enabled,
-                    statusline_ready,
-                    statusline_loaded,
-                ) {
+                if should_request_api_refresh(api_direct_read_enabled, statusline_loaded) {
                     request_api_refresh(&api_poller, &proxy, &mut api_refresh_in_flight);
                 }
             }
@@ -655,12 +638,12 @@ fn ensure_statusline_installed() -> bool {
     }
 }
 
-fn should_request_api_refresh(
-    api_direct_read_enabled: bool,
-    statusline_ready: bool,
-    statusline_loaded: bool,
-) -> bool {
-    api_direct_read_enabled && !statusline_ready && !statusline_loaded
+fn should_request_api_refresh(api_direct_read_enabled: bool, statusline_loaded: bool) -> bool {
+    // When API Direct Read is enabled, fall back to the API whenever the
+    // statusline could not provide fresh data (not installed, missing, or
+    // stale). `statusline_loaded` already reflects read_rate_data's staleness
+    // check, so this also covers a statusline that has gone stale.
+    api_direct_read_enabled && !statusline_loaded
 }
 
 fn refresh_statusline(api_poller: &api_client::ApiPoller) -> bool {
@@ -772,10 +755,13 @@ mod tests {
     }
 
     #[test]
-    fn api_refresh_requires_explicit_opt_in_and_no_statusline() {
-        assert!(!should_request_api_refresh(false, false, false));
-        assert!(!should_request_api_refresh(true, true, false));
-        assert!(!should_request_api_refresh(true, false, true));
-        assert!(should_request_api_refresh(true, false, false));
+    fn api_refresh_requires_explicit_opt_in_and_no_fresh_statusline() {
+        // API Direct Read disabled → never auto-refresh via API.
+        assert!(!should_request_api_refresh(false, false));
+        assert!(!should_request_api_refresh(false, true));
+        // Enabled + fresh statusline data → prefer statusline, skip API.
+        assert!(!should_request_api_refresh(true, true));
+        // Enabled + missing/stale statusline data → fall back to the API.
+        assert!(should_request_api_refresh(true, false));
     }
 }
