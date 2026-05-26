@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use tao::dpi::{LogicalSize, PhysicalPosition};
 use tao::event::{Event, WindowEvent};
-use tao::event_loop::{ControlFlow, EventLoopBuilder};
+use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
 use tao::platform::macos::{ActivationPolicy, EventLoopExtMacOS};
 use tao::window::WindowBuilder;
 use tray_icon::TrayIconEvent;
@@ -29,6 +29,8 @@ enum AppEvent {
     StatusLineUpdate,
     TimerTick,
     CodexRefreshTick,
+    ApiRefreshComplete,
+    ManualRefreshComplete(ManualRefreshResult),
     UpdateAvailable(updater::UpdateInfo),
     UpdateNotAvailable,
     UpdateFailed(String),
@@ -36,6 +38,12 @@ enum AppEvent {
     AuthLoginFailed(String),
     ManualRefresh,
     ToggleWindow(String),
+    ToggleApiDirectRead,
+}
+
+enum ManualRefreshResult {
+    ApiCalled,
+    Cooldown(u64),
 }
 
 const FILE_CHANGE_DEBOUNCE_INTERVAL: Duration = Duration::from_millis(250);
@@ -141,6 +149,9 @@ fn main() {
                     let key = msg["toggle_window:".len()..].to_string();
                     let _ = proxy_ipc.send_event(AppEvent::ToggleWindow(key));
                 }
+                "toggle_api_direct_read" => {
+                    let _ = proxy_ipc.send_event(AppEvent::ToggleApiDirectRead);
+                }
                 msg if msg.starts_with("resize:") => {
                     if let Ok(h) = msg[7..].parse::<f64>() {
                         let _ = proxy_ipc.send_event(AppEvent::Resize(h));
@@ -230,30 +241,36 @@ fn main() {
 
     // --- API poller (fetches real rate limit data) ---
     let api_poller = api_client::ApiPoller::new();
-    if !refresh_statusline(&api_poller) {
-        api_poller.poll(); // Initial fetch
-    }
+    // Install/update statusline integration before deciding whether API fallback is needed.
+    let statusline_ready = ensure_statusline_installed();
+    let initial_statusline_loaded = refresh_statusline(&api_poller);
 
     // --- Initial data load ---
     let mut codex_cache = codex_rate::CodexRateCache::default();
-    let mut visible = config::load().visible;
+    let mut app_config = config::load();
+    let mut visible = app_config.visible;
+    let mut api_direct_read_enabled = app_config.api_direct_read_enabled;
     let api_data = api_poller.get_data();
-    render_rate_state(&webview, &tray_app, &mut codex_cache, &api_data, visible);
+    render_rate_state(
+        &webview,
+        &tray_app,
+        &mut codex_cache,
+        &api_data,
+        visible,
+        api_direct_read_enabled,
+    );
     // Set version in UI
     let _ = webview.evaluate_script(&format!("setVersion('{}')", env!("CARGO_PKG_VERSION")));
+    let _ = webview.evaluate_script(&format!("setApiDirectRead({})", api_direct_read_enabled));
     // Enable auto-launch by default on first run
     if !autolaunch::is_enabled() {
         let _ = autolaunch::enable();
     }
     let autolaunch_enabled = autolaunch::is_enabled();
     let _ = webview.evaluate_script(&format!("setAutoLaunch({})", autolaunch_enabled));
-    // Always install statusline integration (no toggle needed)
-    if !statusline::is_installed()
-        && let Err(e) = statusline::install()
-    {
-        eprintln!("[statusline] Auto-install failed: {}", e);
-    }
     let mut pending_file_refresh = DebouncedRefresh::new(FILE_CHANGE_DEBOUNCE_INTERVAL);
+    let mut api_refresh_in_flight = false;
+    let mut manual_refresh_in_flight = false;
 
     // --- File watcher ---
     let (tx, rx) = mpsc::channel();
@@ -309,6 +326,14 @@ fn main() {
         }
     });
 
+    if should_request_api_refresh(
+        api_direct_read_enabled,
+        statusline_ready,
+        initial_statusline_loaded,
+    ) {
+        request_api_refresh(&api_poller, &proxy, &mut api_refresh_in_flight);
+    }
+
     // --- Event receivers ---
     let tray_channel = TrayIconEvent::receiver();
     let mut popover_visible = false;
@@ -320,12 +345,24 @@ fn main() {
 
         if pending_file_refresh.take_due(now) {
             codex_cache.invalidate();
-            refresh_statusline(&api_poller);
-            api_poller.poll();
+            let statusline_loaded = refresh_statusline(&api_poller);
             let api_data = api_poller.get_data();
-            let effective_pct =
-                render_rate_state(&webview, &tray_app, &mut codex_cache, &api_data, visible);
+            let effective_pct = render_rate_state(
+                &webview,
+                &tray_app,
+                &mut codex_cache,
+                &api_data,
+                visible,
+                api_direct_read_enabled,
+            );
             notifier.check_and_notify(effective_pct);
+            if should_request_api_refresh(
+                api_direct_read_enabled,
+                statusline_ready,
+                statusline_loaded,
+            ) {
+                request_api_refresh(&api_poller, &proxy, &mut api_refresh_in_flight);
+            }
         }
 
         // Tray icon click → toggle popover
@@ -345,10 +382,16 @@ fn main() {
                 window.set_outer_position(PhysicalPosition::new(x, y));
                 window.set_visible(true);
                 window.set_focus();
-                // Force immediate refresh when opening popover
-                api_poller.poll();
-                let api_data = api_poller.get_data();
-                render_rate_state(&webview, &tray_app, &mut codex_cache, &api_data, visible);
+                // Keep the popover responsive: open immediately, then refresh data off the UI thread.
+                if refresh_statusline(&api_poller) {
+                    let _ = proxy.send_event(AppEvent::ApiRefreshComplete);
+                } else if should_request_api_refresh(
+                    api_direct_read_enabled,
+                    statusline_ready,
+                    false,
+                ) {
+                    request_api_refresh(&api_poller, &proxy, &mut api_refresh_in_flight);
+                }
             } else {
                 window.set_visible(false);
             }
@@ -369,14 +412,30 @@ fn main() {
                 // StatusLine data file was updated by Claude Code
                 if let Some(data) = statusline::read_rate_data() {
                     api_poller.set_statusline_data(data.clone());
-                    let effective_pct =
-                        render_rate_state(&webview, &tray_app, &mut codex_cache, &data, visible);
+                    let effective_pct = render_rate_state(
+                        &webview,
+                        &tray_app,
+                        &mut codex_cache,
+                        &data,
+                        visible,
+                        api_direct_read_enabled,
+                    );
                     notifier.check_and_notify(effective_pct);
                 } else {
                     api_poller.clear_statusline();
-                    api_poller.poll();
                     let api_data = api_poller.get_data();
-                    render_rate_state(&webview, &tray_app, &mut codex_cache, &api_data, visible);
+                    render_rate_state(
+                        &webview,
+                        &tray_app,
+                        &mut codex_cache,
+                        &api_data,
+                        visible,
+                        api_direct_read_enabled,
+                    );
+                    if should_request_api_refresh(api_direct_read_enabled, statusline_ready, false)
+                    {
+                        request_api_refresh(&api_poller, &proxy, &mut api_refresh_in_flight);
+                    }
                 }
             }
 
@@ -385,40 +444,126 @@ fn main() {
             }
 
             Event::UserEvent(AppEvent::TimerTick) => {
-                refresh_statusline(&api_poller);
-                api_poller.poll();
+                let statusline_loaded = refresh_statusline(&api_poller);
                 let api_data = api_poller.get_data();
-                render_rate_state(&webview, &tray_app, &mut codex_cache, &api_data, visible);
+                render_rate_state(
+                    &webview,
+                    &tray_app,
+                    &mut codex_cache,
+                    &api_data,
+                    visible,
+                    api_direct_read_enabled,
+                );
+                if should_request_api_refresh(
+                    api_direct_read_enabled,
+                    statusline_ready,
+                    statusline_loaded,
+                ) {
+                    request_api_refresh(&api_poller, &proxy, &mut api_refresh_in_flight);
+                }
             }
 
             Event::UserEvent(AppEvent::CodexRefreshTick) => {
                 let api_data = api_poller.get_data();
-                let effective_pct =
-                    render_rate_state(&webview, &tray_app, &mut codex_cache, &api_data, visible);
+                let effective_pct = render_rate_state(
+                    &webview,
+                    &tray_app,
+                    &mut codex_cache,
+                    &api_data,
+                    visible,
+                    api_direct_read_enabled,
+                );
                 notifier.check_and_notify(effective_pct);
             }
 
             Event::UserEvent(AppEvent::ManualRefresh) => {
                 codex_cache.invalidate();
-                let api_called = api_poller.force_poll();
-                let api_data = api_poller.get_data();
-                render_rate_state(&webview, &tray_app, &mut codex_cache, &api_data, visible);
-                if api_called {
-                    let _ = webview.evaluate_script("setRefreshResult(true)");
+                if api_direct_read_enabled {
+                    request_manual_refresh(&api_poller, &proxy, &mut manual_refresh_in_flight);
                 } else {
-                    let remaining = api_poller.get_cooldown_remaining().unwrap_or(0);
-                    let _ =
-                        webview.evaluate_script(&format!("setRefreshResult(false, {})", remaining));
+                    refresh_statusline(&api_poller);
+                    let api_data = api_poller.get_data();
+                    render_rate_state(
+                        &webview,
+                        &tray_app,
+                        &mut codex_cache,
+                        &api_data,
+                        visible,
+                        api_direct_read_enabled,
+                    );
+                    let _ = webview.evaluate_script("setRefreshResult('local')");
+                }
+            }
+
+            Event::UserEvent(AppEvent::ApiRefreshComplete) => {
+                api_refresh_in_flight = false;
+                let api_data = api_poller.get_data();
+                render_rate_state(
+                    &webview,
+                    &tray_app,
+                    &mut codex_cache,
+                    &api_data,
+                    visible,
+                    api_direct_read_enabled,
+                );
+            }
+
+            Event::UserEvent(AppEvent::ManualRefreshComplete(result)) => {
+                manual_refresh_in_flight = false;
+                let api_data = api_poller.get_data();
+                render_rate_state(
+                    &webview,
+                    &tray_app,
+                    &mut codex_cache,
+                    &api_data,
+                    visible,
+                    api_direct_read_enabled,
+                );
+                match result {
+                    ManualRefreshResult::ApiCalled => {
+                        let _ = webview.evaluate_script("setRefreshResult('api')");
+                    }
+                    ManualRefreshResult::Cooldown(remaining) => {
+                        let _ = webview.evaluate_script(&format!(
+                            "setRefreshResult('cooldown', {})",
+                            remaining
+                        ));
+                    }
                 }
             }
 
             Event::UserEvent(AppEvent::ToggleWindow(ref key)) => {
                 if let Some(next) = visible.toggled(key) {
                     visible = next;
-                    config::save(&config::Config { visible });
+                    app_config.visible = visible;
+                    config::save(&app_config);
                     let api_data = api_poller.get_data();
-                    render_rate_state(&webview, &tray_app, &mut codex_cache, &api_data, visible);
+                    render_rate_state(
+                        &webview,
+                        &tray_app,
+                        &mut codex_cache,
+                        &api_data,
+                        visible,
+                        api_direct_read_enabled,
+                    );
                 }
+            }
+
+            Event::UserEvent(AppEvent::ToggleApiDirectRead) => {
+                api_direct_read_enabled = !api_direct_read_enabled;
+                app_config.api_direct_read_enabled = api_direct_read_enabled;
+                config::save(&app_config);
+                let _ = webview
+                    .evaluate_script(&format!("setApiDirectRead({})", api_direct_read_enabled));
+                let api_data = api_poller.get_data();
+                render_rate_state(
+                    &webview,
+                    &tray_app,
+                    &mut codex_cache,
+                    &api_data,
+                    visible,
+                    api_direct_read_enabled,
+                );
             }
 
             Event::UserEvent(AppEvent::Resize(height)) => {
@@ -455,6 +600,69 @@ fn main() {
     });
 }
 
+fn request_api_refresh(
+    api_poller: &api_client::ApiPoller,
+    proxy: &EventLoopProxy<AppEvent>,
+    in_flight: &mut bool,
+) {
+    if *in_flight {
+        return;
+    }
+    *in_flight = true;
+
+    let api_poller = api_poller.clone();
+    let proxy = proxy.clone();
+    std::thread::spawn(move || {
+        api_poller.poll();
+        let _ = proxy.send_event(AppEvent::ApiRefreshComplete);
+    });
+}
+
+fn request_manual_refresh(
+    api_poller: &api_client::ApiPoller,
+    proxy: &EventLoopProxy<AppEvent>,
+    in_flight: &mut bool,
+) {
+    if *in_flight {
+        return;
+    }
+    *in_flight = true;
+
+    let api_poller = api_poller.clone();
+    let proxy = proxy.clone();
+    std::thread::spawn(move || {
+        let api_called = api_poller.force_poll();
+        let result = if api_called {
+            ManualRefreshResult::ApiCalled
+        } else {
+            ManualRefreshResult::Cooldown(api_poller.get_cooldown_remaining().unwrap_or(0))
+        };
+        let _ = proxy.send_event(AppEvent::ManualRefreshComplete(result));
+    });
+}
+
+fn ensure_statusline_installed() -> bool {
+    if statusline::is_installed() {
+        return true;
+    }
+
+    match statusline::install() {
+        Ok(_) => true,
+        Err(e) => {
+            eprintln!("[statusline] Auto-install failed: {}", e);
+            false
+        }
+    }
+}
+
+fn should_request_api_refresh(
+    api_direct_read_enabled: bool,
+    statusline_ready: bool,
+    statusline_loaded: bool,
+) -> bool {
+    api_direct_read_enabled && !statusline_ready && !statusline_loaded
+}
+
 fn refresh_statusline(api_poller: &api_client::ApiPoller) -> bool {
     if let Some(data) = statusline::read_rate_data() {
         api_poller.set_statusline_data(data);
@@ -471,11 +679,19 @@ fn render_rate_state(
     codex_cache: &mut codex_rate::CodexRateCache,
     api_data: &api_client::ApiRateLimitData,
     visible: config::VisibleWindows,
+    api_direct_read_enabled: bool,
 ) -> u32 {
     let codex_data = codex_cache.load_latest();
     let menu_bar = rate_state::menu_bar_summary_for_visible(api_data, codex_data.as_ref(), visible);
     tray_app.update_percent(menu_bar.percent);
-    push_to_webview(webview, api_data, codex_data.as_ref(), &menu_bar, visible);
+    push_to_webview(
+        webview,
+        api_data,
+        codex_data.as_ref(),
+        &menu_bar,
+        visible,
+        api_direct_read_enabled,
+    );
     menu_bar.percent
 }
 
@@ -513,6 +729,7 @@ struct DashboardPayload<'a> {
     codex: Option<&'a codex_rate::CodexRateLimitData>,
     menu_bar: &'a rate_state::MenuBarSummary,
     visible: config::VisibleWindows,
+    api_direct_read_enabled: bool,
 }
 
 fn push_to_webview(
@@ -521,12 +738,14 @@ fn push_to_webview(
     codex_data: Option<&codex_rate::CodexRateLimitData>,
     menu_bar: &rate_state::MenuBarSummary,
     visible: config::VisibleWindows,
+    api_direct_read_enabled: bool,
 ) {
     let payload = DashboardPayload {
         claude: api_data,
         codex: codex_data,
         menu_bar,
         visible,
+        api_direct_read_enabled,
     };
 
     if let Ok(json) = serde_json::to_string(&payload) {
@@ -550,5 +769,13 @@ mod tests {
         assert!(!debounce.take_due(start + Duration::from_millis(449)));
         assert!(debounce.take_due(start + Duration::from_millis(450)));
         assert!(!debounce.take_due(start + Duration::from_millis(451)));
+    }
+
+    #[test]
+    fn api_refresh_requires_explicit_opt_in_and_no_statusline() {
+        assert!(!should_request_api_refresh(false, false, false));
+        assert!(!should_request_api_refresh(true, true, false));
+        assert!(!should_request_api_refresh(true, false, true));
+        assert!(should_request_api_refresh(true, false, false));
     }
 }

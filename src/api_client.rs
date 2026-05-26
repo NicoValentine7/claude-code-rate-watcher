@@ -9,6 +9,7 @@ const USER_AGENT: &str = concat!("claude-code-rate-watcher/", env!("CARGO_PKG_VE
 const CACHE_TTL_ACTIVE: Duration = Duration::from_secs(90);
 const CACHE_TTL_IDLE: Duration = Duration::from_secs(300);
 const MANUAL_REFRESH_COOLDOWN: Duration = Duration::from_secs(30);
+const AUTH_FAILURE_BACKOFF: Duration = Duration::from_secs(6 * 3600);
 /// Backoff durations for consecutive 429 errors: 15s, 30s, 60s, 120s, 300s
 const RATE_LIMIT_BACKOFFS: [u64; 5] = [15, 30, 60, 120, 300];
 
@@ -98,6 +99,7 @@ impl RateLimitHttpClient for UreqRateLimitHttpClient {
 }
 
 /// Shared state for API rate limit data with caching.
+#[derive(Clone)]
 pub struct ApiPoller {
     data: Arc<Mutex<ApiRateLimitData>>,
     /// Last successfully fetched data (kept across errors for fallback display)
@@ -172,7 +174,9 @@ impl ApiPoller {
     /// Mark statusline data as stale (e.g., file too old).
     pub fn clear_statusline(&self) {
         *self.statusline_fresh.lock().unwrap() = false;
-        if *self.data_source.lock().unwrap() == Some(ClaudeDataSource::StatusLine) {
+        let was_using_statusline =
+            *self.data_source.lock().unwrap() == Some(ClaudeDataSource::StatusLine);
+        if was_using_statusline {
             let mut data = self.data.lock().unwrap();
             if data.is_live {
                 data.is_live = false;
@@ -181,8 +185,8 @@ impl ApiPoller {
                 data.retry_at = None;
                 data.suggest_relogin = false;
             }
+            *self.last_fetch.lock().unwrap() = None;
         }
-        *self.last_fetch.lock().unwrap() = None;
     }
 
     pub fn get_data(&self) -> ApiRateLimitData {
@@ -272,6 +276,7 @@ impl ApiPoller {
                 data.is_live = false;
                 data.error_message = Some("No credentials found".into());
                 eprintln!("[api] No credentials found in keychain");
+                self.store_auth_failure();
                 return;
             }
         };
@@ -298,6 +303,9 @@ impl ApiPoller {
                     data.error_message = Some("Token refresh failed".into());
                     data.error_detail = Some(e);
                     data.retry_count += 1;
+                    data.suggest_relogin = true;
+                    drop(data);
+                    self.store_auth_failure();
                     return;
                 }
             }
@@ -317,6 +325,11 @@ impl ApiPoller {
         } else {
             CACHE_TTL_IDLE
         };
+    }
+
+    fn store_auth_failure(&self) {
+        *self.last_fetch.lock().unwrap() = Some(Instant::now());
+        *self.cache_ttl.lock().unwrap() = AUTH_FAILURE_BACKOFF;
     }
 
     fn try_fetch(&self, credential: &AuthCredential) {
@@ -607,10 +620,31 @@ mod tests {
     struct FakeCredentials {
         credential: Option<AuthCredential>,
         expired: bool,
+        refresh_error: Option<String>,
+        credential_calls: AtomicUsize,
+        refresh_calls: AtomicUsize,
+    }
+
+    impl FakeCredentials {
+        fn new(credential: Option<AuthCredential>, expired: bool) -> Self {
+            Self {
+                credential,
+                expired,
+                refresh_error: None,
+                credential_calls: AtomicUsize::new(0),
+                refresh_calls: AtomicUsize::new(0),
+            }
+        }
+
+        fn with_refresh_error(mut self, error: &str) -> Self {
+            self.refresh_error = Some(error.to_string());
+            self
+        }
     }
 
     impl auth::CredentialProvider for FakeCredentials {
         fn get_credential(&self) -> Option<AuthCredential> {
+            self.credential_calls.fetch_add(1, Ordering::SeqCst);
             self.credential.clone()
         }
 
@@ -619,6 +653,10 @@ mod tests {
         }
 
         fn refresh_token(&self) -> Result<String, String> {
+            self.refresh_calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(error) = &self.refresh_error {
+                return Err(error.clone());
+            }
             Ok("refreshed-token".to_string())
         }
 
@@ -656,10 +694,10 @@ mod tests {
 
     #[test]
     fn poll_uses_injected_credentials_and_http_client() {
-        let credentials = Arc::new(FakeCredentials {
-            credential: Some(AuthCredential::Bearer("token".to_string())),
-            expired: false,
-        });
+        let credentials = Arc::new(FakeCredentials::new(
+            Some(AuthCredential::Bearer("token".to_string())),
+            false,
+        ));
         let http = Arc::new(FakeHttp {
             usage_calls: AtomicUsize::new(0),
             data: ApiRateLimitData {
@@ -668,8 +706,11 @@ mod tests {
                 ..Default::default()
             },
         });
-        let poller =
-            ApiPoller::new_with_dependencies(credentials, http.clone(), BackoffPolicy::default());
+        let poller = ApiPoller::new_with_dependencies(
+            credentials.clone(),
+            http.clone(),
+            BackoffPolicy::default(),
+        );
 
         poller.poll();
 
@@ -679,16 +720,16 @@ mod tests {
 
     #[test]
     fn poll_sets_auth_missing_without_credentials() {
-        let credentials = Arc::new(FakeCredentials {
-            credential: None,
-            expired: false,
-        });
+        let credentials = Arc::new(FakeCredentials::new(None, false));
         let http = Arc::new(FakeHttp {
             usage_calls: AtomicUsize::new(0),
             data: ApiRateLimitData::default(),
         });
-        let poller =
-            ApiPoller::new_with_dependencies(credentials, http.clone(), BackoffPolicy::default());
+        let poller = ApiPoller::new_with_dependencies(
+            credentials.clone(),
+            http.clone(),
+            BackoffPolicy::default(),
+        );
 
         poller.poll();
 
@@ -696,14 +737,18 @@ mod tests {
         assert_eq!(http.usage_calls.load(Ordering::SeqCst), 0);
         assert!(data.auth_missing);
         assert_eq!(data.error_message.as_deref(), Some("No credentials found"));
+
+        poller.poll();
+
+        assert_eq!(credentials.credential_calls.load(Ordering::SeqCst), 1);
     }
 
     #[test]
     fn clear_statusline_marks_statusline_data_stale_and_forces_api_poll() {
-        let credentials = Arc::new(FakeCredentials {
-            credential: Some(AuthCredential::Bearer("token".to_string())),
-            expired: false,
-        });
+        let credentials = Arc::new(FakeCredentials::new(
+            Some(AuthCredential::Bearer("token".to_string())),
+            false,
+        ));
         let http = Arc::new(FakeHttp {
             usage_calls: AtomicUsize::new(0),
             data: ApiRateLimitData {
@@ -736,5 +781,60 @@ mod tests {
         let data = poller.get_data();
         assert_eq!(data.five_hour_percent, Some(42));
         assert!(data.is_live);
+    }
+
+    #[test]
+    fn token_refresh_failure_backs_off_before_retrying_keychain() {
+        let credentials = Arc::new(
+            FakeCredentials::new(Some(AuthCredential::Bearer("token".to_string())), true)
+                .with_refresh_error("refresh failed"),
+        );
+        let http = Arc::new(FakeHttp {
+            usage_calls: AtomicUsize::new(0),
+            data: ApiRateLimitData::default(),
+        });
+        let poller = ApiPoller::new_with_dependencies(
+            credentials.clone(),
+            http.clone(),
+            BackoffPolicy::default(),
+        );
+
+        poller.poll();
+
+        let data = poller.get_data();
+        assert!(data.auth_missing);
+        assert_eq!(data.error_message.as_deref(), Some("Token refresh failed"));
+        assert!(data.suggest_relogin);
+        assert_eq!(credentials.refresh_calls.load(Ordering::SeqCst), 1);
+
+        poller.poll();
+
+        assert_eq!(credentials.refresh_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(http.usage_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn clear_statusline_keeps_api_cache_when_api_is_source() {
+        let credentials = Arc::new(FakeCredentials::new(
+            Some(AuthCredential::Bearer("token".to_string())),
+            false,
+        ));
+        let http = Arc::new(FakeHttp {
+            usage_calls: AtomicUsize::new(0),
+            data: ApiRateLimitData {
+                five_hour_percent: Some(42),
+                is_live: true,
+                ..Default::default()
+            },
+        });
+        let poller =
+            ApiPoller::new_with_dependencies(credentials, http.clone(), BackoffPolicy::default());
+
+        poller.poll();
+        poller.clear_statusline();
+        poller.poll();
+
+        assert_eq!(http.usage_calls.load(Ordering::SeqCst), 1);
+        assert!(poller.get_data().is_live);
     }
 }

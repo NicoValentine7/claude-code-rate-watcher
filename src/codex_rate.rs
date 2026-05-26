@@ -94,15 +94,42 @@ impl CodexRateCache {
             .collect::<Vec<_>>();
 
         if self.last_signature.as_ref() != Some(&signature) {
-            self.latest_snapshot = files
-                .iter()
-                .filter_map(|file| parse_session_file(&file.path))
-                .max_by_key(|snapshot| snapshot.timestamp);
+            self.latest_snapshot = latest_snapshot_from_session_files(&files);
             self.last_signature = Some(signature);
         }
 
         self.latest_snapshot.clone().map(to_rate_limit_data)
     }
+}
+
+fn latest_snapshot_from_session_files(files: &[SessionFile]) -> Option<RateLimitSnapshot> {
+    let mut latest: Option<RateLimitSnapshot> = None;
+
+    for file in files {
+        if latest
+            .as_ref()
+            .is_some_and(|snapshot| file_cannot_contain_newer_snapshot(file, snapshot.timestamp))
+        {
+            break;
+        }
+
+        let Some(snapshot) = parse_session_file(&file.path) else {
+            continue;
+        };
+        if latest
+            .as_ref()
+            .is_none_or(|existing| snapshot.timestamp > existing.timestamp)
+        {
+            latest = Some(snapshot);
+        }
+    }
+
+    latest
+}
+
+fn file_cannot_contain_newer_snapshot(file: &SessionFile, timestamp: DateTime<Utc>) -> bool {
+    let modified: DateTime<Utc> = file.modified.into();
+    modified <= timestamp
 }
 
 fn collect_candidate_session_files() -> Option<Vec<SessionFile>> {
@@ -157,6 +184,9 @@ fn parse_session_file(path: &Path) -> Option<RateLimitSnapshot> {
 
     for line in reader.lines().map_while(Result::ok) {
         if line.is_empty() {
+            continue;
+        }
+        if !line.contains("\"rate_limits\"") {
             continue;
         }
 

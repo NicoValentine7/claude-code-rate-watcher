@@ -50,6 +50,8 @@ impl VisibleWindows {
 pub struct Config {
     #[serde(default)]
     pub visible: VisibleWindows,
+    #[serde(default)]
+    pub api_direct_read_enabled: bool,
 }
 
 fn config_path() -> Option<PathBuf> {
@@ -129,9 +131,18 @@ mod tests {
     fn config_deserializes_with_missing_fields() {
         let config: Config = serde_json::from_str("{}").unwrap();
         assert_eq!(config.visible, VisibleWindows::default());
+        assert!(!config.api_direct_read_enabled);
 
         let partial: Config = serde_json::from_str(r#"{"visible":{"codex_5h":false}}"#).unwrap();
         assert!(!partial.visible.codex_5h);
         assert!(partial.visible.claude_5h);
+    }
+
+    #[test]
+    fn api_direct_read_can_be_enabled_from_config() {
+        let config: Config = serde_json::from_str(r#"{"api_direct_read_enabled":true}"#).unwrap();
+
+        assert!(config.api_direct_read_enabled);
+        assert_eq!(config.visible, VisibleWindows::default());
     }
 }
