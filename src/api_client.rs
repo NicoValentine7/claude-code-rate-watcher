@@ -211,6 +211,18 @@ impl ApiPoller {
         data
     }
 
+    /// Invalidate the cache so the next `poll()` actually contacts the API.
+    ///
+    /// After an auth/refresh failure, `store_auth_failure` parks the poller on a
+    /// multi-hour backoff (`AUTH_FAILURE_BACKOFF`). When the user re-authenticates
+    /// (e.g. via the "Login with Claude Code" button), the freshly stored
+    /// credentials must be picked up immediately instead of waiting out that
+    /// backoff — so clear `last_fetch` and any stale statusline freshness flag.
+    pub fn invalidate_cache(&self) {
+        *self.last_fetch.lock().unwrap() = None;
+        *self.statusline_fresh.lock().unwrap() = false;
+    }
+
     /// Force a refresh, bypassing cache TTL and statusline.
     /// Returns `true` if the API was actually called, `false` if cooldown is active.
     pub fn force_poll(&self) -> bool {
@@ -618,11 +630,11 @@ fn classify_ureq_error(err: &ureq::Error) -> (String, String, bool, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     struct FakeCredentials {
         credential: Option<AuthCredential>,
-        expired: bool,
+        expired: AtomicBool,
         refresh_error: Option<String>,
         credential_calls: AtomicUsize,
         refresh_calls: AtomicUsize,
@@ -632,7 +644,7 @@ mod tests {
         fn new(credential: Option<AuthCredential>, expired: bool) -> Self {
             Self {
                 credential,
-                expired,
+                expired: AtomicBool::new(expired),
                 refresh_error: None,
                 credential_calls: AtomicUsize::new(0),
                 refresh_calls: AtomicUsize::new(0),
@@ -643,6 +655,11 @@ mod tests {
             self.refresh_error = Some(error.to_string());
             self
         }
+
+        /// Simulate the user re-authenticating: the stored token is fresh again.
+        fn set_expired(&self, expired: bool) {
+            self.expired.store(expired, Ordering::SeqCst);
+        }
     }
 
     impl auth::CredentialProvider for FakeCredentials {
@@ -652,7 +669,7 @@ mod tests {
         }
 
         fn is_token_expired(&self) -> bool {
-            self.expired
+            self.expired.load(Ordering::SeqCst)
         }
 
         fn refresh_token(&self) -> Result<String, String> {
@@ -814,6 +831,79 @@ mod tests {
 
         assert_eq!(credentials.refresh_calls.load(Ordering::SeqCst), 1);
         assert_eq!(http.usage_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn invalidate_cache_forces_next_poll_to_hit_api() {
+        let credentials = Arc::new(FakeCredentials::new(
+            Some(AuthCredential::Bearer("token".to_string())),
+            false,
+        ));
+        let http = Arc::new(FakeHttp {
+            usage_calls: AtomicUsize::new(0),
+            data: ApiRateLimitData {
+                five_hour_percent: Some(42),
+                is_live: true,
+                ..Default::default()
+            },
+        });
+        let poller =
+            ApiPoller::new_with_dependencies(credentials, http.clone(), BackoffPolicy::default());
+
+        poller.poll();
+        assert_eq!(http.usage_calls.load(Ordering::SeqCst), 1);
+
+        // Within the cache TTL a second poll is a no-op.
+        poller.poll();
+        assert_eq!(http.usage_calls.load(Ordering::SeqCst), 1);
+
+        // Invalidating the cache lets the next poll reach the API again.
+        poller.invalidate_cache();
+        poller.poll();
+        assert_eq!(http.usage_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn relogin_recovers_after_auth_failure_backoff() {
+        // Expired token + failing refresh → auth_missing and a long backoff.
+        let credentials = Arc::new(
+            FakeCredentials::new(Some(AuthCredential::Bearer("token".to_string())), true)
+                .with_refresh_error("refresh failed"),
+        );
+        let http = Arc::new(FakeHttp {
+            usage_calls: AtomicUsize::new(0),
+            data: ApiRateLimitData {
+                five_hour_percent: Some(42),
+                is_live: true,
+                ..Default::default()
+            },
+        });
+        let poller = ApiPoller::new_with_dependencies(
+            credentials.clone(),
+            http.clone(),
+            BackoffPolicy::default(),
+        );
+
+        poller.poll();
+        assert!(poller.get_data().auth_missing);
+        assert_eq!(credentials.refresh_calls.load(Ordering::SeqCst), 1);
+
+        // The user re-authenticates: the stored token is valid again. Without
+        // invalidating the cache, the backoff still gates polling, so the fresh
+        // credentials would be ignored — this is the bug the fix addresses.
+        credentials.set_expired(false);
+        poller.poll();
+        assert_eq!(http.usage_calls.load(Ordering::SeqCst), 0);
+
+        // After invalidating the cache (as the login-success path does), the
+        // next poll reaches the API and recovers live data.
+        poller.invalidate_cache();
+        poller.poll();
+        assert_eq!(http.usage_calls.load(Ordering::SeqCst), 1);
+        let data = poller.get_data();
+        assert!(data.is_live);
+        assert!(!data.auth_missing);
+        assert_eq!(data.five_hour_percent, Some(42));
     }
 
     #[test]
