@@ -35,6 +35,7 @@ enum AppEvent {
     UpdateNotAvailable,
     UpdateFailed(String),
     Resize(f64),
+    AuthLoginSucceeded,
     AuthLoginFailed(String),
     ManualRefresh,
     ToggleWindow(String),
@@ -121,7 +122,7 @@ fn main() {
                         {
                             Ok(output) if output.status.success() => {
                                 eprintln!("[auth] Login succeeded");
-                                let _ = proxy_auth.send_event(AppEvent::TimerTick);
+                                let _ = proxy_auth.send_event(AppEvent::AuthLoginSucceeded);
                             }
                             Ok(output) => {
                                 let stderr = String::from_utf8_lossy(&output.stderr);
@@ -567,6 +568,26 @@ fn main() {
             Event::UserEvent(AppEvent::UpdateFailed(ref msg)) => {
                 if let Ok(json) = serde_json::to_string(msg) {
                     let _ = webview.evaluate_script(&format!("showUpdateFailed({})", json));
+                }
+            }
+
+            Event::UserEvent(AppEvent::AuthLoginSucceeded) => {
+                // Fresh credentials were just written to the keychain. Drop the
+                // auth-failure backoff so the new token is read right away
+                // instead of waiting out AUTH_FAILURE_BACKOFF.
+                api_poller.invalidate_cache();
+                let statusline_loaded = refresh_statusline(&api_poller);
+                let api_data = api_poller.get_data();
+                render_rate_state(
+                    &webview,
+                    &tray_app,
+                    &mut codex_cache,
+                    &api_data,
+                    visible,
+                    api_direct_read_enabled,
+                );
+                if should_request_api_refresh(api_direct_read_enabled, statusline_loaded) {
+                    request_api_refresh(&api_poller, &proxy, &mut api_refresh_in_flight);
                 }
             }
 
