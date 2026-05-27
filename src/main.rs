@@ -4,6 +4,7 @@ mod auth;
 mod autolaunch;
 mod codex_rate;
 mod config;
+mod diagnostics;
 mod file_watcher;
 mod icon;
 mod notification;
@@ -59,13 +60,20 @@ fn main() {
         return;
     }
 
+    diagnostics::init();
+
     let _single_instance_guard = match single_instance::acquire() {
-        Ok(Some(guard)) => guard,
+        Ok(Some(guard)) => {
+            diagnostics::event("single_instance.acquired");
+            guard
+        }
         Ok(None) => {
+            diagnostics::event("single_instance.already_running");
             eprintln!("[single-instance] another ccrw instance is already running");
             return;
         }
         Err(err) => {
+            diagnostics::event(format!("single_instance.error err={}", err));
             eprintln!("[single-instance] failed to acquire lock: {}", err);
             return;
         }
@@ -111,27 +119,45 @@ fn main() {
                         .spawn();
                 }
                 "auth_login" => {
+                    diagnostics::event("ipc.auth_login");
                     let proxy_auth = proxy_ipc.clone();
                     std::thread::spawn(move || {
                         let claude_bin = auth::find_claude_binary()
                             .unwrap_or_else(|| std::path::PathBuf::from("claude"));
+                        diagnostics::event(format!(
+                            "auth.login.start claude_bin={}",
+                            claude_bin.display()
+                        ));
                         eprintln!("[auth] Running: {} auth login", claude_bin.display());
                         match std::process::Command::new(&claude_bin)
                             .args(["auth", "login"])
                             .output()
                         {
                             Ok(output) if output.status.success() => {
+                                diagnostics::event(format!(
+                                    "auth.login.success status={} stdout_bytes={} stderr_bytes={}",
+                                    output.status,
+                                    output.stdout.len(),
+                                    output.stderr.len()
+                                ));
                                 eprintln!("[auth] Login succeeded");
                                 let _ = proxy_auth.send_event(AppEvent::AuthLoginSucceeded);
                             }
                             Ok(output) => {
                                 let stderr = String::from_utf8_lossy(&output.stderr);
+                                diagnostics::event(format!(
+                                    "auth.login.failure status={} stdout_bytes={} stderr_bytes={}",
+                                    output.status,
+                                    output.stdout.len(),
+                                    output.stderr.len()
+                                ));
                                 eprintln!("[auth] Login failed: {}", stderr);
                                 let _ = proxy_auth.send_event(AppEvent::AuthLoginFailed(
                                     stderr.trim().to_string(),
                                 ));
                             }
                             Err(e) => {
+                                diagnostics::event(format!("auth.login.spawn_error err={}", e));
                                 eprintln!("[auth] Failed to run claude: {}", e);
                                 let msg = if e.kind() == std::io::ErrorKind::NotFound {
                                     "Claude Code CLI not found. Install it first.".to_string()
@@ -151,6 +177,7 @@ fn main() {
                     let _ = proxy_ipc.send_event(AppEvent::ToggleWindow(key));
                 }
                 "toggle_api_direct_read" => {
+                    diagnostics::event("ipc.toggle_api_direct_read");
                     let _ = proxy_ipc.send_event(AppEvent::ToggleApiDirectRead);
                 }
                 msg if msg.starts_with("resize:") => {
@@ -159,6 +186,7 @@ fn main() {
                     }
                 }
                 "manual_refresh" => {
+                    diagnostics::event("ipc.manual_refresh");
                     let _ = proxy_ipc.send_event(AppEvent::ManualRefresh);
                 }
                 "check_update" => {
@@ -243,7 +271,7 @@ fn main() {
     // --- API poller (fetches real rate limit data) ---
     let api_poller = api_client::ApiPoller::new();
     // Install/update statusline integration before deciding whether API fallback is needed.
-    ensure_statusline_installed();
+    let statusline_installed = ensure_statusline_installed();
     let initial_statusline_loaded = refresh_statusline(&api_poller);
 
     // --- Initial data load ---
@@ -251,6 +279,16 @@ fn main() {
     let mut app_config = config::load();
     let mut visible = app_config.visible;
     let mut api_direct_read_enabled = app_config.api_direct_read_enabled;
+    diagnostics::event(format!(
+        "config.loaded api_direct_read={} visible_claude_5h={} visible_claude_week={} visible_codex_5h={} visible_codex_week={} statusline_installed={} initial_statusline_loaded={}",
+        api_direct_read_enabled,
+        visible.claude_5h,
+        visible.claude_week,
+        visible.codex_5h,
+        visible.codex_week,
+        statusline_installed,
+        initial_statusline_loaded
+    ));
     let api_data = api_poller.get_data();
     render_rate_state(
         &webview,
@@ -328,7 +366,13 @@ fn main() {
     });
 
     if should_request_api_refresh(api_direct_read_enabled, initial_statusline_loaded) {
+        diagnostics::event("startup.api_refresh_requested");
         request_api_refresh(&api_poller, &proxy, &mut api_refresh_in_flight);
+    } else {
+        diagnostics::event(format!(
+            "startup.api_refresh_skipped api_direct_read={} statusline_loaded={}",
+            api_direct_read_enabled, initial_statusline_loaded
+        ));
     }
 
     // --- Event receivers ---
@@ -341,6 +385,7 @@ fn main() {
         *control_flow = ControlFlow::WaitUntil(now + Duration::from_millis(100));
 
         if pending_file_refresh.take_due(now) {
+            diagnostics::event("event.file_refresh_due");
             codex_cache.invalidate();
             let statusline_loaded = refresh_statusline(&api_poller);
             let api_data = api_poller.get_data();
@@ -354,6 +399,7 @@ fn main() {
             );
             notifier.check_and_notify(effective_pct);
             if should_request_api_refresh(api_direct_read_enabled, statusline_loaded) {
+                diagnostics::event("event.file_refresh.api_refresh_requested");
                 request_api_refresh(&api_poller, &proxy, &mut api_refresh_in_flight);
             }
         }
@@ -368,6 +414,7 @@ fn main() {
         {
             popover_visible = !popover_visible;
             api_poller.set_active(popover_visible);
+            diagnostics::event(format!("tray.click popover_visible={}", popover_visible));
             if popover_visible {
                 // Position below the tray icon, centered horizontally
                 let x = rect.position.x + (rect.size.width as f64 / 2.0) - (POPOVER_WIDTH / 2.0);
@@ -377,8 +424,10 @@ fn main() {
                 window.set_focus();
                 // Keep the popover responsive: open immediately, then refresh data off the UI thread.
                 if refresh_statusline(&api_poller) {
+                    diagnostics::event("tray.open.statusline_loaded");
                     let _ = proxy.send_event(AppEvent::ApiRefreshComplete);
                 } else if should_request_api_refresh(api_direct_read_enabled, false) {
+                    diagnostics::event("tray.open.api_refresh_requested");
                     request_api_refresh(&api_poller, &proxy, &mut api_refresh_in_flight);
                 }
             } else {
@@ -400,17 +449,40 @@ fn main() {
             Event::UserEvent(AppEvent::StatusLineUpdate) => {
                 // StatusLine data file was updated by Claude Code
                 if let Some(data) = statusline::read_rate_data() {
-                    api_poller.set_statusline_data(data.clone());
-                    let effective_pct = render_rate_state(
-                        &webview,
-                        &tray_app,
-                        &mut codex_cache,
-                        &data,
-                        visible,
-                        api_direct_read_enabled,
-                    );
-                    notifier.check_and_notify(effective_pct);
+                    if data.has_rate_limits() {
+                        diagnostics::event(format!(
+                            "event.statusline_update.loaded {}",
+                            data.diagnostic_summary()
+                        ));
+                        api_poller.set_statusline_data(data.clone());
+                        let effective_pct = render_rate_state(
+                            &webview,
+                            &tray_app,
+                            &mut codex_cache,
+                            &data,
+                            visible,
+                            api_direct_read_enabled,
+                        );
+                        notifier.check_and_notify(effective_pct);
+                    } else {
+                        diagnostics::event("event.statusline_update.empty_rate_limits");
+                        api_poller.clear_statusline();
+                        let api_data = api_poller.get_data();
+                        render_rate_state(
+                            &webview,
+                            &tray_app,
+                            &mut codex_cache,
+                            &api_data,
+                            visible,
+                            api_direct_read_enabled,
+                        );
+                        if should_request_api_refresh(api_direct_read_enabled, false) {
+                            diagnostics::event("event.statusline_update.api_refresh_requested");
+                            request_api_refresh(&api_poller, &proxy, &mut api_refresh_in_flight);
+                        }
+                    }
                 } else {
+                    diagnostics::event("event.statusline_update.unusable");
                     api_poller.clear_statusline();
                     let api_data = api_poller.get_data();
                     render_rate_state(
@@ -422,6 +494,7 @@ fn main() {
                         api_direct_read_enabled,
                     );
                     if should_request_api_refresh(api_direct_read_enabled, false) {
+                        diagnostics::event("event.statusline_update.api_refresh_requested");
                         request_api_refresh(&api_poller, &proxy, &mut api_refresh_in_flight);
                     }
                 }
@@ -443,6 +516,7 @@ fn main() {
                     api_direct_read_enabled,
                 );
                 if should_request_api_refresh(api_direct_read_enabled, statusline_loaded) {
+                    diagnostics::event("timer.api_refresh_requested");
                     request_api_refresh(&api_poller, &proxy, &mut api_refresh_in_flight);
                 }
             }
@@ -463,8 +537,10 @@ fn main() {
             Event::UserEvent(AppEvent::ManualRefresh) => {
                 codex_cache.invalidate();
                 if api_direct_read_enabled {
+                    diagnostics::event("manual_refresh.api_requested");
                     request_manual_refresh(&api_poller, &proxy, &mut manual_refresh_in_flight);
                 } else {
+                    diagnostics::event("manual_refresh.local_requested");
                     refresh_statusline(&api_poller);
                     let api_data = api_poller.get_data();
                     render_rate_state(
@@ -482,6 +558,10 @@ fn main() {
             Event::UserEvent(AppEvent::ApiRefreshComplete) => {
                 api_refresh_in_flight = false;
                 let api_data = api_poller.get_data();
+                diagnostics::event(format!(
+                    "api_refresh.complete {}",
+                    api_data.diagnostic_summary()
+                ));
                 render_rate_state(
                     &webview,
                     &tray_app,
@@ -495,6 +575,10 @@ fn main() {
             Event::UserEvent(AppEvent::ManualRefreshComplete(result)) => {
                 manual_refresh_in_flight = false;
                 let api_data = api_poller.get_data();
+                diagnostics::event(format!(
+                    "manual_refresh.complete {}",
+                    api_data.diagnostic_summary()
+                ));
                 render_rate_state(
                     &webview,
                     &tray_app,
@@ -537,6 +621,10 @@ fn main() {
                 api_direct_read_enabled = !api_direct_read_enabled;
                 app_config.api_direct_read_enabled = api_direct_read_enabled;
                 config::save(&app_config);
+                diagnostics::event(format!(
+                    "config.api_direct_read_toggled enabled={}",
+                    api_direct_read_enabled
+                ));
                 let _ = webview
                     .evaluate_script(&format!("setApiDirectRead({})", api_direct_read_enabled));
                 let api_data = api_poller.get_data();
@@ -572,6 +660,7 @@ fn main() {
             }
 
             Event::UserEvent(AppEvent::AuthLoginSucceeded) => {
+                diagnostics::event("auth.login.event_succeeded");
                 // Fresh credentials were just written to the keychain. Drop the
                 // auth-failure backoff so the new token is read right away
                 // instead of waiting out AUTH_FAILURE_BACKOFF.
@@ -587,11 +676,18 @@ fn main() {
                     api_direct_read_enabled,
                 );
                 if should_request_api_refresh(api_direct_read_enabled, statusline_loaded) {
+                    diagnostics::event("auth.login.api_refresh_requested");
                     request_api_refresh(&api_poller, &proxy, &mut api_refresh_in_flight);
+                } else {
+                    diagnostics::event(format!(
+                        "auth.login.api_refresh_skipped api_direct_read={} statusline_loaded={}",
+                        api_direct_read_enabled, statusline_loaded
+                    ));
                 }
             }
 
             Event::UserEvent(AppEvent::AuthLoginFailed(ref msg)) => {
+                diagnostics::event(format!("auth.login.event_failed msg_bytes={}", msg.len()));
                 let escaped = msg
                     .replace('\\', "\\\\")
                     .replace('\'', "\\'")
@@ -610,14 +706,20 @@ fn request_api_refresh(
     in_flight: &mut bool,
 ) {
     if *in_flight {
+        diagnostics::event("api_refresh.skip already_in_flight=true");
         return;
     }
     *in_flight = true;
+    diagnostics::event("api_refresh.start");
 
     let api_poller = api_poller.clone();
     let proxy = proxy.clone();
     std::thread::spawn(move || {
         api_poller.poll();
+        diagnostics::event(format!(
+            "api_refresh.thread_done {}",
+            api_poller.get_data().diagnostic_summary()
+        ));
         let _ = proxy.send_event(AppEvent::ApiRefreshComplete);
     });
 }
@@ -628,9 +730,11 @@ fn request_manual_refresh(
     in_flight: &mut bool,
 ) {
     if *in_flight {
+        diagnostics::event("manual_refresh.skip already_in_flight=true");
         return;
     }
     *in_flight = true;
+    diagnostics::event("manual_refresh.start");
 
     let api_poller = api_poller.clone();
     let proxy = proxy.clone();
@@ -641,18 +745,28 @@ fn request_manual_refresh(
         } else {
             ManualRefreshResult::Cooldown(api_poller.get_cooldown_remaining().unwrap_or(0))
         };
+        diagnostics::event(format!(
+            "manual_refresh.thread_done api_called={} {}",
+            api_called,
+            api_poller.get_data().diagnostic_summary()
+        ));
         let _ = proxy.send_event(AppEvent::ManualRefreshComplete(result));
     });
 }
 
 fn ensure_statusline_installed() -> bool {
     if statusline::is_installed() {
+        diagnostics::event("statusline.install already_current=true");
         return true;
     }
 
     match statusline::install() {
-        Ok(_) => true,
+        Ok(created) => {
+            diagnostics::event(format!("statusline.install success changed={}", created));
+            true
+        }
         Err(e) => {
+            diagnostics::event(format!("statusline.install failure err={}", e));
             eprintln!("[statusline] Auto-install failed: {}", e);
             false
         }
@@ -669,9 +783,19 @@ fn should_request_api_refresh(api_direct_read_enabled: bool, statusline_loaded: 
 
 fn refresh_statusline(api_poller: &api_client::ApiPoller) -> bool {
     if let Some(data) = statusline::read_rate_data() {
+        if !data.has_rate_limits() {
+            diagnostics::event("statusline.refresh empty_rate_limits treated_as_missing=true");
+            api_poller.clear_statusline();
+            return false;
+        }
+        diagnostics::event(format!(
+            "statusline.refresh loaded {}",
+            data.diagnostic_summary()
+        ));
         api_poller.set_statusline_data(data);
         true
     } else {
+        diagnostics::event("statusline.refresh unavailable");
         api_poller.clear_statusline();
         false
     }

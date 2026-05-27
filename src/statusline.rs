@@ -1,4 +1,5 @@
 use crate::api_client::ApiRateLimitData;
+use crate::diagnostics;
 use serde::Deserialize;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -32,8 +33,28 @@ fn helper_script_path() -> Option<PathBuf> {
 /// Returns None if the file doesn't exist, can't be parsed, or is stale.
 pub fn read_rate_data() -> Option<ApiRateLimitData> {
     let path = rate_data_path()?;
-    let content = std::fs::read_to_string(&path).ok()?;
-    let data: StatusLineRateData = serde_json::from_str(&content).ok()?;
+    let content = match std::fs::read_to_string(&path) {
+        Ok(content) => content,
+        Err(e) => {
+            diagnostics::event(format!(
+                "statusline.read failed_read path={} err={}",
+                path.display(),
+                e
+            ));
+            return None;
+        }
+    };
+    let data: StatusLineRateData = match serde_json::from_str(&content) {
+        Ok(data) => data,
+        Err(e) => {
+            diagnostics::event(format!(
+                "statusline.read failed_parse path={} err={}",
+                path.display(),
+                e
+            ));
+            return None;
+        }
+    };
 
     // Check staleness via embedded timestamp
     if let Some(ts) = data.timestamp {
@@ -46,11 +67,20 @@ pub fn read_rate_data() -> Option<ApiRateLimitData> {
                 "[statusline] Data is stale ({}s old), waiting for fresh statusline data",
                 now - ts
             );
+            diagnostics::event(format!(
+                "statusline.read stale path={} age_secs={}",
+                path.display(),
+                now - ts
+            ));
             return None;
         }
     } else {
         // No timestamp — check file mtime
         if !is_file_fresh(&path) {
+            diagnostics::event(format!(
+                "statusline.read stale_mtime path={}",
+                path.display()
+            ));
             return None;
         }
     }
@@ -68,7 +98,7 @@ pub fn read_rate_data() -> Option<ApiRateLimitData> {
         })
     };
 
-    Some(ApiRateLimitData {
+    let result = ApiRateLimitData {
         five_hour_percent: data.five_hour_percent,
         seven_day_percent: data.seven_day_percent,
         five_hour_resets_at: convert_resets_at(&data.five_hour_resets_at),
@@ -80,7 +110,13 @@ pub fn read_rate_data() -> Option<ApiRateLimitData> {
         retry_count: 0,
         retry_at: None,
         suggest_relogin: false,
-    })
+    };
+    diagnostics::event(format!(
+        "statusline.read success path={} {}",
+        path.display(),
+        result.diagnostic_summary()
+    ));
+    Some(result)
 }
 
 /// Check if the file was modified within the stale threshold.
@@ -112,6 +148,10 @@ pub fn install() -> Result<bool, String> {
     // Update ~/.claude/settings.json
     configure_settings(&script_path)?;
 
+    diagnostics::event(format!(
+        "statusline.install wrote_helper path={}",
+        script_path.display()
+    ));
     eprintln!(
         "[statusline] Helper script installed at {}",
         script_path.display()

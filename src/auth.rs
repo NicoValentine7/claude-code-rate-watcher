@@ -1,6 +1,8 @@
 use std::process::Command;
 use std::time::Duration;
 
+use crate::diagnostics;
+
 const OAUTH_TOKEN_URL: &str = "https://console.anthropic.com/v1/oauth/token";
 const OAUTH_CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
 const CLAUDE_CODE_KEYCHAIN_SERVICE: &str = "Claude Code-credentials";
@@ -13,6 +15,15 @@ pub enum AuthCredential {
     Cookie(String),
     /// Bearer token auth (from Claude Code-credentials keychain entry)
     Bearer(String),
+}
+
+impl AuthCredential {
+    pub fn kind(&self) -> &'static str {
+        match self {
+            AuthCredential::Cookie(_) => "cookie",
+            AuthCredential::Bearer(_) => "bearer",
+        }
+    }
 }
 
 pub trait CredentialProvider: Send + Sync {
@@ -47,14 +58,17 @@ impl CredentialProvider for KeychainCredentialProvider {
 pub fn get_credential() -> Option<AuthCredential> {
     // Try Bearer token first (from `claude setup-token` or normal OAuth flow)
     if let Some(token) = get_bearer_token() {
+        diagnostics::event("auth.credential found kind=bearer");
         return Some(AuthCredential::Bearer(token));
     }
 
     // Fallback: cookie-based auth from Claude Desktop
     if let Some(cookie) = get_cookie_header() {
+        diagnostics::event("auth.credential found kind=cookie");
         return Some(AuthCredential::Cookie(cookie));
     }
 
+    diagnostics::event("auth.credential missing");
     None
 }
 
@@ -62,11 +76,17 @@ pub fn get_credential() -> Option<AuthCredential> {
 pub fn is_token_expired() -> bool {
     let raw = match read_keychain_entry() {
         Some(r) => r,
-        None => return true,
+        None => {
+            diagnostics::event("auth.token_expiry missing_keychain_entry");
+            return true;
+        }
     };
     let parsed: serde_json::Value = match serde_json::from_str(&raw) {
         Ok(v) => v,
-        Err(_) => return true,
+        Err(e) => {
+            diagnostics::event(format!("auth.token_expiry parse_error err={}", e));
+            return true;
+        }
     };
     let expires_at = parsed
         .get("claudeAiOauth")
@@ -80,15 +100,25 @@ pub fn is_token_expired() -> bool {
                 .unwrap_or_default()
                 .as_millis() as i64;
             // Expired or expires within 5 minutes
-            ms < now_ms + 300_000
+            let expired = ms < now_ms + 300_000;
+            diagnostics::event(format!(
+                "auth.token_expiry checked expired={} millis_until_expiry={}",
+                expired,
+                ms.saturating_sub(now_ms)
+            ));
+            expired
         }
-        None => true,
+        None => {
+            diagnostics::event("auth.token_expiry missing_expires_at");
+            true
+        }
     }
 }
 
 /// Refresh the OAuth token using the stored refresh token.
 /// Returns Ok(new_access_token) on success, Err(message) on failure.
 pub fn refresh_token() -> Result<String, String> {
+    diagnostics::event("auth.refresh_token start");
     let raw = read_keychain_entry().ok_or("No keychain entry found")?;
     let parsed: serde_json::Value =
         serde_json::from_str(&raw).map_err(|e| format!("Parse error: {}", e))?;
@@ -153,6 +183,7 @@ pub fn refresh_token() -> Result<String, String> {
     // Save back to keychain
     save_keychain_entry(&serde_json::to_string(&full).unwrap())?;
 
+    diagnostics::event("auth.refresh_token success");
     eprintln!("[auth] Token refreshed successfully");
     Ok(new_access)
 }
@@ -161,34 +192,59 @@ pub fn refresh_token() -> Result<String, String> {
 fn get_bearer_token() -> Option<String> {
     let raw = read_keychain_entry()?;
     let parsed: serde_json::Value = serde_json::from_str(&raw).ok()?;
-    parsed
+    let token = parsed
         .get("claudeAiOauth")?
         .get("accessToken")?
         .as_str()
-        .map(|s| s.to_string())
+        .map(|s| s.to_string());
+    if token.is_none() {
+        diagnostics::event("auth.bearer missing_access_token");
+    }
+    token
 }
 
 /// Read session cookie from "cookie.claude" keychain entry.
 fn get_cookie_header() -> Option<String> {
+    diagnostics::event("auth.cookie lookup_start account=cookie.claude");
     let output = Command::new("security")
         .args(["find-generic-password", "-a", "cookie.claude", "-w"])
         .output()
         .ok()?;
 
     if !output.status.success() {
+        diagnostics::event(format!(
+            "auth.cookie lookup_failed status={} stderr_bytes={}",
+            output.status,
+            output.stderr.len()
+        ));
         return None;
     }
 
     let raw = String::from_utf8(output.stdout).ok()?.trim().to_string();
     let parsed: serde_json::Value = serde_json::from_str(&raw).ok()?;
-    parsed.get("cookieHeader")?.as_str().map(|s| s.to_string())
+    let cookie = parsed.get("cookieHeader")?.as_str().map(|s| s.to_string());
+    diagnostics::event(format!(
+        "auth.cookie lookup_success found={}",
+        cookie.is_some()
+    ));
+    cookie
 }
 
 fn read_keychain_entry() -> Option<String> {
-    if let Ok(value) =
-        keychain::read_generic_password(CLAUDE_CODE_KEYCHAIN_SERVICE, CLAUDE_CODE_KEYCHAIN_ACCOUNT)
-    {
-        return Some(value.trim().to_string());
+    match keychain::read_generic_password(
+        CLAUDE_CODE_KEYCHAIN_SERVICE,
+        CLAUDE_CODE_KEYCHAIN_ACCOUNT,
+    ) {
+        Ok(value) => {
+            diagnostics::event("auth.keychain direct_read_success service=Claude Code-credentials");
+            return Some(value.trim().to_string());
+        }
+        Err(err) => {
+            diagnostics::event(format!(
+                "auth.keychain direct_read_failed service=Claude Code-credentials err={}",
+                err
+            ));
+        }
     }
 
     let output = Command::new("security")
@@ -202,9 +258,15 @@ fn read_keychain_entry() -> Option<String> {
         .ok()?;
 
     if !output.status.success() {
+        diagnostics::event(format!(
+            "auth.keychain security_read_failed status={} stderr_bytes={}",
+            output.status,
+            output.stderr.len()
+        ));
         return None;
     }
 
+    diagnostics::event("auth.keychain security_read_success service=Claude Code-credentials");
     Some(String::from_utf8(output.stdout).ok()?.trim().to_string())
 }
 
@@ -221,22 +283,30 @@ pub fn find_claude_binary() -> Option<std::path::PathBuf> {
     ];
     for path in &candidates {
         if path.exists() {
+            diagnostics::event(format!("auth.claude_binary found path={}", path.display()));
             return Some(path.clone());
         }
     }
     // Last resort: bare "claude" — works if launched from terminal with PATH set
+    diagnostics::event("auth.claude_binary not_found_using_path_lookup");
     None
 }
 
 fn run_claude_auth_status() -> bool {
     let claude_bin = find_claude_binary().unwrap_or_else(|| std::path::PathBuf::from("claude"));
-    std::process::Command::new(&claude_bin)
+    let success = std::process::Command::new(&claude_bin)
         .args(["auth", "status"])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()
         .map(|s| s.success())
-        .unwrap_or(false)
+        .unwrap_or(false);
+    diagnostics::event(format!(
+        "auth.status checked claude_bin={} success={}",
+        claude_bin.display(),
+        success
+    ));
+    success
 }
 
 fn save_keychain_entry(value: &str) -> Result<(), String> {

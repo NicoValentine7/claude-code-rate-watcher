@@ -65,6 +65,16 @@ brew upgrade NicoValentine7/tap/claude-code-rate-watcher
 
 If installed from source or direct download, the app checks for updates automatically and shows an update banner in the popover when a new version is available.
 
+## Diagnostics
+
+The app writes a local, sanitized diagnostic log for troubleshooting:
+
+```text
+~/Library/Logs/Claude Code Rate Watcher/ccrw.log
+```
+
+The log records state transitions such as statusline freshness, API Direct Read fallback, Claude Code login command success/failure, and API error classes. It does not write OAuth tokens, cookies, API keys, or raw credential payloads.
+
 ## Uninstall
 
 ### Homebrew

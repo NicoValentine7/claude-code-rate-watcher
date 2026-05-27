@@ -1,4 +1,5 @@
 use crate::auth::{self, AuthCredential};
+use crate::diagnostics;
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -59,6 +60,30 @@ pub struct ApiRateLimitData {
     /// Suggest user to re-login manually (after auth status didn't help)
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub suggest_relogin: bool,
+}
+
+impl ApiRateLimitData {
+    pub fn has_rate_limits(&self) -> bool {
+        self.five_hour_percent.is_some() || self.seven_day_percent.is_some()
+    }
+
+    pub fn diagnostic_summary(&self) -> String {
+        format!(
+            "live={} auth_missing={} has_5h={} has_7d={} retry_count={} retry_at={} suggest_relogin={} error_message={} error_detail={}",
+            self.is_live,
+            self.auth_missing,
+            self.five_hour_percent.is_some(),
+            self.seven_day_percent.is_some(),
+            self.retry_count,
+            self.retry_at.as_deref().unwrap_or("none"),
+            self.suggest_relogin,
+            self.error_message.as_deref().unwrap_or("none"),
+            self.error_detail
+                .as_deref()
+                .map(|detail| diagnostics::preview(detail, 180))
+                .unwrap_or_else(|| "none".to_string())
+        )
+    }
 }
 
 #[derive(Deserialize)]
@@ -165,11 +190,16 @@ impl ApiPoller {
     /// When idle, polling interval is extended to reduce API load.
     pub fn set_active(&self, active: bool) {
         *self.is_active.lock().unwrap() = active;
+        diagnostics::event(format!("api.set_active active={}", active));
     }
 
     /// Update data from statusline (called when ccrw-rate-data.json changes).
     pub fn set_statusline_data(&self, data: ApiRateLimitData) {
         *self.statusline_fresh.lock().unwrap() = true;
+        diagnostics::event(format!(
+            "api.statusline_data.set {}",
+            data.diagnostic_summary()
+        ));
         self.store_success(data, ClaudeDataSource::StatusLine);
         eprintln!("[api] Updated from statusline data");
     }
@@ -190,6 +220,10 @@ impl ApiPoller {
             }
             *self.last_fetch.lock().unwrap() = None;
         }
+        diagnostics::event(format!(
+            "api.statusline_data.clear was_using_statusline={}",
+            was_using_statusline
+        ));
     }
 
     pub fn get_data(&self) -> ApiRateLimitData {
@@ -221,6 +255,7 @@ impl ApiPoller {
     pub fn invalidate_cache(&self) {
         *self.last_fetch.lock().unwrap() = None;
         *self.statusline_fresh.lock().unwrap() = false;
+        diagnostics::event("api.cache.invalidate");
     }
 
     /// Force a refresh, bypassing cache TTL and statusline.
@@ -231,10 +266,15 @@ impl ApiPoller {
             if let Some(t) = *last
                 && t.elapsed() < MANUAL_REFRESH_COOLDOWN
             {
+                diagnostics::event(format!(
+                    "api.force_poll.cooldown remaining_secs={}",
+                    (MANUAL_REFRESH_COOLDOWN - t.elapsed()).as_secs()
+                ));
                 return false;
             }
         }
 
+        diagnostics::event("api.force_poll.start");
         *self.last_manual_refresh.lock().unwrap() = Some(Instant::now());
 
         // Temporarily bypass statusline and cache
@@ -269,6 +309,7 @@ impl ApiPoller {
     pub fn poll(&self) {
         // Skip API polling if statusline data is fresh
         if *self.statusline_fresh.lock().unwrap() {
+            diagnostics::event("api.poll.skip statusline_fresh=true");
             return;
         }
 
@@ -279,10 +320,15 @@ impl ApiPoller {
             if let Some(t) = *last
                 && t.elapsed() < ttl
             {
+                diagnostics::event(format!(
+                    "api.poll.skip cache_ttl_remaining_secs={}",
+                    (ttl - t.elapsed()).as_secs()
+                ));
                 return;
             }
         }
 
+        diagnostics::event("api.poll.start");
         let credential = match self.credentials.get_credential() {
             Some(c) => c,
             None => {
@@ -291,26 +337,41 @@ impl ApiPoller {
                 data.is_live = false;
                 data.error_message = Some("No credentials found".into());
                 eprintln!("[api] No credentials found in keychain");
+                diagnostics::event("api.poll.auth_missing no_credentials");
                 self.store_auth_failure();
                 return;
             }
         };
+        diagnostics::event(format!(
+            "api.poll.credential_found kind={}",
+            credential.kind()
+        ));
 
         // Check if token is expired before making API calls
         if let AuthCredential::Bearer(_) = &credential
             && self.credentials.is_token_expired()
         {
+            diagnostics::event("api.poll.token_expired refresh_attempt=true");
             eprintln!("[api] Token expired, attempting refresh...");
             match self.credentials.refresh_token() {
                 Ok(_) => {
+                    diagnostics::event("api.poll.token_refresh_success");
                     eprintln!("[api] Token refreshed, retrying with new credential");
                     // Re-read credential after refresh
                     if let Some(new_cred) = self.credentials.get_credential() {
+                        diagnostics::event(format!(
+                            "api.poll.retry_after_refresh kind={}",
+                            new_cred.kind()
+                        ));
                         self.try_fetch(&new_cred);
                         return;
                     }
                 }
                 Err(e) => {
+                    diagnostics::event(format!(
+                        "api.poll.token_refresh_failed err={}",
+                        diagnostics::preview(&e, 180)
+                    ));
                     eprintln!("[api] Token refresh failed: {}", e);
                     let mut data = self.data.lock().unwrap();
                     data.auth_missing = true;
@@ -330,6 +391,11 @@ impl ApiPoller {
     }
 
     fn store_success(&self, result: ApiRateLimitData, source: ClaudeDataSource) {
+        diagnostics::event(format!(
+            "api.store_success source={:?} {}",
+            source,
+            result.diagnostic_summary()
+        ));
         *self.last_good.lock().unwrap() = Some(result.clone());
         *self.data.lock().unwrap() = result;
         *self.data_source.lock().unwrap() = Some(source);
@@ -345,18 +411,34 @@ impl ApiPoller {
     fn store_auth_failure(&self) {
         *self.last_fetch.lock().unwrap() = Some(Instant::now());
         *self.cache_ttl.lock().unwrap() = AUTH_FAILURE_BACKOFF;
+        diagnostics::event(format!(
+            "api.store_auth_failure backoff_secs={}",
+            AUTH_FAILURE_BACKOFF.as_secs()
+        ));
     }
 
     fn try_fetch(&self, credential: &AuthCredential) {
         let mut effective_credential = credential.clone();
+        diagnostics::event(format!(
+            "api.try_fetch.start credential_kind={}",
+            effective_credential.kind()
+        ));
 
         // Try /api/oauth/usage first
         match self.http.usage(&effective_credential) {
             Ok(result) => {
+                diagnostics::event(format!("api.usage.success {}", result.diagnostic_summary()));
                 self.store_success(result, ClaudeDataSource::Api);
                 return;
             }
             Err(err) => {
+                diagnostics::event(format!(
+                    "api.usage.failure message={} detail={} auth_error={} rate_limited={}",
+                    err.message,
+                    diagnostics::preview(&err.detail, 180),
+                    err.is_auth_error,
+                    err.is_rate_limited
+                ));
                 eprintln!(
                     "[api] /api/oauth/usage failed: {} — {}",
                     err.message, err.detail
@@ -368,11 +450,17 @@ impl ApiPoller {
                         && self.credentials.refresh_token().is_ok()
                         && let Some(new_cred) = self.credentials.get_credential()
                     {
+                        diagnostics::event("api.usage.auth_error refresh_success retry=true");
                         effective_credential = new_cred.clone();
                         if let Ok(result) = self.http.usage(&new_cred) {
+                            diagnostics::event(format!(
+                                "api.usage.retry_success {}",
+                                result.diagnostic_summary()
+                            ));
                             self.store_success(result, ClaudeDataSource::Api);
                             return;
                         }
+                        diagnostics::event("api.usage.retry_failed");
                     }
                 }
 
@@ -381,20 +469,28 @@ impl ApiPoller {
 
                     // First 429: try `claude auth status` to refresh session
                     if current_count == 0 {
+                        diagnostics::event("api.usage.rate_limited auth_status_attempt=true");
                         eprintln!(
                             "[api] 429 received, running `claude auth status` to refresh session..."
                         );
                         if self.credentials.refresh_session_status() {
+                            diagnostics::event("api.usage.auth_status_success retry=true");
                             eprintln!("[api] `claude auth status` succeeded, retrying API call...");
                             // Re-read credential and retry immediately
                             if let Some(new_cred) = self.credentials.get_credential()
                                 && let Ok(result) = self.http.usage(&new_cred)
                             {
+                                diagnostics::event(format!(
+                                    "api.usage.retry_after_auth_status_success {}",
+                                    result.diagnostic_summary()
+                                ));
                                 self.store_success(result, ClaudeDataSource::Api);
                                 return;
                             }
+                            diagnostics::event("api.usage.retry_after_auth_status_failed");
                             eprintln!("[api] Retry after `claude auth status` still failed");
                         } else {
+                            diagnostics::event("api.usage.auth_status_failed");
                             eprintln!("[api] `claude auth status` failed");
                         }
                     }
@@ -411,6 +507,12 @@ impl ApiPoller {
                     data.suggest_relogin = true;
                     *self.last_fetch.lock().unwrap() = Some(Instant::now());
                     *self.cache_ttl.lock().unwrap() = backoff;
+                    diagnostics::event(format!(
+                        "api.usage.rate_limit_backoff retry_count={} backoff_secs={} retry_at={}",
+                        data.retry_count,
+                        backoff.as_secs(),
+                        data.retry_at.as_deref().unwrap_or("none")
+                    ));
                     return;
                 }
             }
@@ -418,26 +520,50 @@ impl ApiPoller {
 
         // Fallback: Haiku probe (Bearer token only)
         if let AuthCredential::Bearer(token) = &effective_credential {
+            diagnostics::event("api.haiku_probe.start");
             match self.http.haiku_probe(token) {
                 Ok(result) => {
+                    diagnostics::event(format!(
+                        "api.haiku_probe.success {}",
+                        result.diagnostic_summary()
+                    ));
                     self.store_success(result, ClaudeDataSource::Api);
                 }
                 Err(err) => {
+                    diagnostics::event(format!(
+                        "api.haiku_probe.failure message={} detail={} auth_error={} rate_limited={}",
+                        err.message,
+                        diagnostics::preview(&err.detail, 180),
+                        err.is_auth_error,
+                        err.is_rate_limited
+                    ));
                     eprintln!("[api] Haiku probe failed: {} — {}", err.message, err.detail);
 
                     if err.is_auth_error {
                         // Last resort: try refresh
                         match self.credentials.refresh_token() {
                             Ok(_) => {
+                                diagnostics::event(
+                                    "api.haiku_probe.auth_error refresh_success retry=true",
+                                );
                                 if let Some(AuthCredential::Bearer(new_token)) =
                                     self.credentials.get_credential()
                                     && let Ok(result) = self.http.haiku_probe(&new_token)
                                 {
+                                    diagnostics::event(format!(
+                                        "api.haiku_probe.retry_success {}",
+                                        result.diagnostic_summary()
+                                    ));
                                     self.store_success(result, ClaudeDataSource::Api);
                                     return;
                                 }
+                                diagnostics::event("api.haiku_probe.retry_failed");
                             }
                             Err(e) => {
+                                diagnostics::event(format!(
+                                    "api.haiku_probe.refresh_failed err={}",
+                                    diagnostics::preview(&e, 180)
+                                ));
                                 eprintln!("[api] Refresh failed after Haiku 401: {}", e);
                                 let mut data = self.data.lock().unwrap();
                                 data.auth_missing = true;
@@ -461,6 +587,7 @@ impl ApiPoller {
             }
         } else {
             // Cookie-based auth, usage API failed, no Haiku fallback
+            diagnostics::event("api.cookie_no_haiku_fallback");
             let mut data = self.data.lock().unwrap();
             data.is_live = false;
             data.error_message = Some("API unavailable".into());
@@ -736,6 +863,27 @@ mod tests {
 
         assert_eq!(http.usage_calls.load(Ordering::SeqCst), 1);
         assert_eq!(poller.get_data().five_hour_percent, Some(42));
+    }
+
+    #[test]
+    fn rate_limit_data_requires_at_least_one_window_value() {
+        assert!(!ApiRateLimitData::default().has_rate_limits());
+
+        assert!(
+            ApiRateLimitData {
+                five_hour_percent: Some(0),
+                ..Default::default()
+            }
+            .has_rate_limits()
+        );
+
+        assert!(
+            ApiRateLimitData {
+                seven_day_percent: Some(0),
+                ..Default::default()
+            }
+            .has_rate_limits()
+        );
     }
 
     #[test]
