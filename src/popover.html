@@ -315,6 +315,66 @@
   .progress-fill.warning { background: #FF9F0A; }
   .progress-fill.danger { background: #FF453A; }
 
+  /* Usage history (#6) */
+  .history-toggle {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    box-sizing: border-box;
+    padding: 11px 16px;
+    margin: 0;
+    background: none;
+    border: none;
+    border-top: 0.5px solid rgba(255, 255, 255, 0.06);
+    color: rgba(255, 255, 255, 0.75);
+    font-family: inherit;
+    font-size: 12px;
+    cursor: pointer;
+    text-align: left;
+  }
+  .history-toggle:hover { color: #fff; }
+  .history-toggle-icon { font-size: 12px; line-height: 1; }
+  .history-caret {
+    margin-left: auto;
+    opacity: 0.5;
+    transition: transform 0.15s ease;
+  }
+  .history-toggle.open .history-caret { transform: rotate(90deg); }
+  .history-panel { padding: 0 16px 14px; }
+  .history-chart-wrap {
+    background: rgba(255, 255, 255, 0.04);
+    border-radius: 8px;
+    padding: 6px 4px 2px;
+  }
+  #history-chart { display: block; width: 100%; height: auto; }
+  .history-legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 12px;
+    margin-top: 8px;
+  }
+  .history-legend-item {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 10px;
+    color: rgba(255, 255, 255, 0.6);
+  }
+  .history-legend-swatch {
+    width: 10px;
+    height: 3px;
+    border-radius: 2px;
+    flex: none;
+  }
+  .history-empty {
+    font-size: 11px;
+    color: rgba(255, 255, 255, 0.4);
+    padding: 16px 4px;
+    text-align: center;
+    line-height: 1.4;
+  }
+
   .reset-text {
     font-size: 12px;
     color: rgba(255, 255, 255, 0.45);
@@ -714,6 +774,20 @@
             <span class="reset-text" id="codex-weekly-tokens-text"></span>
           </div>
         </div>
+      </div>
+
+      <!-- Usage history (#6, Phase 1): locally recorded snapshots -->
+      <button class="history-toggle" id="history-toggle" onclick="toggleHistory()">
+        <span class="history-toggle-icon">&#x1F4C8;</span>
+        <span class="history-toggle-label">Usage History</span>
+        <span class="history-caret" id="history-caret">&#x203A;</span>
+      </button>
+      <div class="history-panel" id="history-panel" style="display:none">
+        <div class="history-chart-wrap">
+          <svg id="history-chart" viewBox="0 0 320 140" width="100%" height="140" preserveAspectRatio="xMidYMid meet" role="img" aria-label="Usage history chart"></svg>
+        </div>
+        <div class="history-legend" id="history-legend"></div>
+        <div class="history-empty" id="history-empty">No history yet. Usage is recorded every 30 seconds while the app runs.</div>
       </div>
 
     </div>
@@ -1193,6 +1267,139 @@ function setApiDirectRead(enabled) {
     _lastPayload.api_direct_read_enabled = _apiDirectReadEnabled;
     updateData(_lastPayload);
   }
+}
+
+// --- Usage history chart (#6) ---
+// Built with explicit DOM/SVG nodes (no innerHTML) so nothing from the data
+// stream is ever interpreted as markup. Series labels/colors are constants and
+// all data-derived values are numeric.
+var HISTORY_SERIES = [
+  { key: 'claude_5h', label: 'Claude 5h', color: '#5856D6' },
+  { key: 'claude_week', label: 'Claude Wk', color: '#A5A4F3' },
+  { key: 'codex_5h', label: 'Codex 5h', color: '#30D158' },
+  { key: 'codex_week', label: 'Codex Wk', color: '#64D2FF' }
+];
+var SVG_NS = 'http://www.w3.org/2000/svg';
+var _historyBuckets = [];
+
+function _svgEl(name, attrs) {
+  var el = document.createElementNS(SVG_NS, name);
+  for (var k in attrs) {
+    if (Object.prototype.hasOwnProperty.call(attrs, k)) el.setAttribute(k, attrs[k]);
+  }
+  return el;
+}
+
+function _clearNode(node) {
+  while (node.firstChild) node.removeChild(node.firstChild);
+}
+
+function _resizeToContent() {
+  requestAnimationFrame(function() {
+    var h = document.querySelector('.popover').scrollHeight;
+    window.ipc.postMessage('resize:' + h);
+  });
+}
+
+function toggleHistory() {
+  var panel = document.getElementById('history-panel');
+  var toggle = document.getElementById('history-toggle');
+  if (!panel || !toggle) return;
+  var show = panel.style.display === 'none';
+  panel.style.display = show ? 'block' : 'none';
+  toggle.classList.toggle('open', show);
+  if (show) {
+    window.ipc.postMessage('history_query');
+    renderHistoryChart();
+  }
+  _resizeToContent();
+}
+
+// Called from Rust with the bucketized history (array of HistoryBucket).
+function setHistory(buckets) {
+  _historyBuckets = Array.isArray(buckets) ? buckets : [];
+  var panel = document.getElementById('history-panel');
+  if (panel && panel.style.display !== 'none') {
+    renderHistoryChart();
+    _resizeToContent();
+  }
+}
+
+function renderHistoryChart() {
+  var svg = document.getElementById('history-chart');
+  var legend = document.getElementById('history-legend');
+  var empty = document.getElementById('history-empty');
+  if (!svg || !legend || !empty) return;
+
+  _clearNode(svg);
+  _clearNode(legend);
+
+  var pts = _historyBuckets.filter(function(b) {
+    return HISTORY_SERIES.some(function(s) { return b[s.key] != null; });
+  });
+  if (pts.length === 0) {
+    empty.style.display = 'block';
+    return;
+  }
+  empty.style.display = 'none';
+
+  var W = 320, H = 140, padL = 26, padR = 8, padT = 8, padB = 16;
+  var plotW = W - padL - padR, plotH = H - padT - padB;
+  var xs = pts.map(function(b) { return Number(b.bucket_start); });
+  var minX = Math.min.apply(null, xs), maxX = Math.max.apply(null, xs);
+  var spanX = (maxX - minX) || 1;
+  function xFor(bs) { return padL + plotW * (Number(bs) - minX) / spanX; }
+  function yFor(pct) {
+    var v = Math.max(0, Math.min(100, Number(pct)));
+    return padT + plotH * (1 - v / 100);
+  }
+
+  [0, 50, 100].forEach(function(g) {
+    var y = yFor(g);
+    svg.appendChild(_svgEl('line', {
+      x1: padL, y1: y.toFixed(1), x2: W - padR, y2: y.toFixed(1),
+      stroke: 'rgba(255,255,255,0.08)', 'stroke-width': '1'
+    }));
+    var label = _svgEl('text', {
+      x: padL - 5, y: (y + 3).toFixed(1),
+      fill: 'rgba(255,255,255,0.35)', 'font-size': '8', 'text-anchor': 'end'
+    });
+    label.textContent = String(g);
+    svg.appendChild(label);
+  });
+
+  var activeSeries = [];
+  HISTORY_SERIES.forEach(function(s) {
+    var sp = pts.filter(function(b) { return b[s.key] != null; });
+    if (sp.length === 0) return;
+    activeSeries.push(s);
+    if (sp.length === 1) {
+      svg.appendChild(_svgEl('circle', {
+        cx: xFor(sp[0].bucket_start).toFixed(1),
+        cy: yFor(sp[0][s.key]).toFixed(1),
+        r: '2', fill: s.color
+      }));
+      return;
+    }
+    var d = sp.map(function(b) {
+      return xFor(b.bucket_start).toFixed(1) + ',' + yFor(b[s.key]).toFixed(1);
+    }).join(' ');
+    svg.appendChild(_svgEl('polyline', {
+      points: d, fill: 'none', stroke: s.color,
+      'stroke-width': '1.5', 'stroke-linejoin': 'round', 'stroke-linecap': 'round'
+    }));
+  });
+
+  activeSeries.forEach(function(s) {
+    var item = document.createElement('span');
+    item.className = 'history-legend-item';
+    var swatch = document.createElement('span');
+    swatch.className = 'history-legend-swatch';
+    swatch.style.background = s.color;
+    item.appendChild(swatch);
+    item.appendChild(document.createTextNode(s.label));
+    legend.appendChild(item);
+  });
 }
 
 // Hover-based settings menu with window resize
