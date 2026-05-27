@@ -6,6 +6,7 @@ mod codex_rate;
 mod config;
 mod diagnostics;
 mod file_watcher;
+mod history;
 mod icon;
 mod notification;
 mod rate_state;
@@ -284,6 +285,9 @@ fn main() {
     let mut pending_file_refresh = DebouncedRefresh::new(FILE_CHANGE_DEBOUNCE_INTERVAL);
     let mut api_refresh_in_flight = false;
     let mut manual_refresh_in_flight = false;
+    // Local usage-history recording (#6, Phase 1). Self-throttles to ~30s and
+    // appends snapshots to an on-disk JSONL ring buffer; fully offline.
+    let mut history_recorder = history::HistoryRecorder::new();
 
     // --- File watcher ---
     let (tx, rx) = mpsc::channel();
@@ -489,6 +493,15 @@ fn main() {
                     visible,
                     api_direct_read_enabled,
                 );
+                let codex_data = codex_cache.load_latest();
+                if history_recorder.maybe_record(
+                    &api_data,
+                    codex_data.as_ref(),
+                    Instant::now(),
+                    chrono::Utc::now().to_rfc3339(),
+                ) {
+                    diagnostics::event("history.snapshot_recorded");
+                }
                 if should_request_api_refresh(api_direct_read_enabled, statusline_loaded) {
                     diagnostics::event("timer.api_refresh_requested");
                     request_api_refresh(&api_poller, &proxy, &mut api_refresh_in_flight);

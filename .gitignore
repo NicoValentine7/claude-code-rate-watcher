@@ -7,3 +7,4 @@ firebase-debug.log
 /.build
 /dist
 /*.tar.gz
+/output
