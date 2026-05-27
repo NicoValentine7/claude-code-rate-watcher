@@ -215,6 +215,11 @@
     padding: 1px 5px;
   }
 
+  .source-note .reset-text {
+    white-space: normal;
+    line-height: 1.4;
+  }
+
   .error-detail-toggle {
     font-size: 11px;
     color: rgba(255, 255, 255, 0.3);
@@ -631,7 +636,7 @@
       <div class="connecting-spinner">&#x1F4E1;</div>
       <div class="connecting-text">Waiting for Claude Code...</div>
       <div class="error-message" id="error-message"></div>
-      <button class="auth-btn relogin-btn" id="relogin-btn" style="display:none" onclick="startRelogin()">Re-login</button>
+      <button class="auth-btn relogin-btn" id="relogin-btn" style="display:none" onclick="startRelogin()">Check Login</button>
       <div class="relogin-hint" id="relogin-hint" style="display:none">or run <code>claude auth login</code> in terminal</div>
       <button class="error-detail-toggle" id="error-toggle" onclick="toggleErrorDetails()" style="display:none">Show details</button>
       <div class="error-details" id="error-details"></div>
@@ -670,6 +675,15 @@
             <span class="reset-text" id="weekly-reset-text">No activity</span>
             <span class="reset-text" id="weekly-tokens-text"></span>
           </div>
+        </div>
+
+        <div class="section source-note" id="claude-unavailable" style="display:none">
+          <div class="section-header">
+            <span class="section-icon">&#x26A0;</span>
+            <span class="section-label">Claude Code · Status</span>
+            <span class="section-value warning" id="claude-unavailable-status">Waiting</span>
+          </div>
+          <div class="reset-text" id="claude-unavailable-text">Waiting for Claude Code data</div>
         </div>
       </div>
 
@@ -769,6 +783,37 @@ function statusClass(pct) {
 
 function hasRateData(d) {
   return !!d && (d.five_hour_percent != null || d.seven_day_percent != null);
+}
+
+function claudeUnavailableCopy(d) {
+  if (d && d.auth_missing && d.suggest_relogin) {
+    return {
+      status: 'Login',
+      text: 'Run `claude auth login` in Terminal, then check again. Check Login will not read Keychain.'
+    };
+  }
+  if (d && d.error_message === 'StatusLine data is stale') {
+    return {
+      status: 'Stale',
+      text: 'Claude Code statusline data is stale. Use Claude Code once, then refresh.'
+    };
+  }
+  if (_apiDirectReadEnabled && d && d.error_message) {
+    return {
+      status: 'Waiting',
+      text: d.error_message
+    };
+  }
+  return {
+    status: 'Waiting',
+    text: 'No fresh Claude Code rate-limit data yet.'
+  };
+}
+
+function renderClaudeUnavailable(d) {
+  var copy = claudeUnavailableCopy(d);
+  document.getElementById('claude-unavailable-status').textContent = copy.status;
+  document.getElementById('claude-unavailable-text').textContent = copy.text;
 }
 
 function renderRateData(prefix, d) {
@@ -905,7 +950,7 @@ function updateData(payload) {
     // Reset login button state
     var loginBtn = document.getElementById('auth-login-btn');
     loginBtn.disabled = false;
-    loginBtn.textContent = 'Login with Claude Code';
+    loginBtn.textContent = 'Check Login';
     requestAnimationFrame(function() {
       var h = document.querySelector('.popover').scrollHeight;
       window.ipc.postMessage('resize:' + h);
@@ -931,7 +976,19 @@ function updateData(payload) {
       var errDetails = document.getElementById('error-details');
       if (_apiDirectReadEnabled && d.error_message) {
         var isRateLimit = d.error_message.indexOf('429') !== -1 || d.error_message.indexOf('Rate limit') !== -1;
-        if (isRateLimit) {
+        var reloginBtn = document.getElementById('relogin-btn');
+        var reloginHint = document.getElementById('relogin-hint');
+        if (d.suggest_relogin) {
+          var copy = claudeUnavailableCopy(d);
+          document.querySelector('.connecting-spinner').textContent = '\uD83D\uDD11';
+          document.querySelector('.connecting-text').textContent = 'Claude Code needs attention';
+          errMsg.textContent = copy.text;
+          errMsg.className = 'error-message';
+          reloginBtn.disabled = false;
+          reloginBtn.textContent = 'Check Login';
+          reloginBtn.style.display = '';
+          reloginHint.style.display = '';
+        } else if (isRateLimit) {
           document.querySelector('.connecting-spinner').textContent = '\u23F3';
           document.querySelector('.connecting-text').textContent = 'Waiting for API...';
           if (d.retry_at) {
@@ -940,16 +997,8 @@ function updateData(payload) {
             errMsg.textContent = 'Auto-recovers in a few minutes';
           }
           errMsg.className = 'error-message soft';
-          // Show re-login button + hint when suggest_relogin is set
-          var reloginBtn = document.getElementById('relogin-btn');
-          var reloginHint = document.getElementById('relogin-hint');
-          if (d.suggest_relogin) {
-            reloginBtn.style.display = '';
-            reloginHint.style.display = '';
-          } else {
-            reloginBtn.style.display = 'none';
-            reloginHint.style.display = 'none';
-          }
+          reloginBtn.style.display = 'none';
+          reloginHint.style.display = 'none';
         } else {
           document.querySelector('.connecting-spinner').textContent = '\uD83D\uDCE1';
           document.querySelector('.connecting-text').textContent = _apiDirectReadEnabled
@@ -1009,7 +1058,14 @@ function updateData(payload) {
       : (!wantClaude) ? 'Waiting for Codex data...'
       : (!wantCodex) ? 'Waiting for Claude Code...'
       : 'Connecting...';
-    document.getElementById('error-message').style.display = 'none';
+    var waitingError = document.getElementById('error-message');
+    if (wantClaude) {
+      waitingError.textContent = claudeUnavailableCopy(d).text;
+      waitingError.className = 'error-message soft';
+      waitingError.style.display = '';
+    } else {
+      waitingError.style.display = 'none';
+    }
     document.getElementById('error-toggle').style.display = 'none';
     document.getElementById('relogin-btn').style.display = 'none';
     document.getElementById('relogin-hint').style.display = 'none';
@@ -1024,14 +1080,18 @@ function updateData(payload) {
   }
 
   // State 3: Live or stale-with-cached data
+  var showClaudeUnavailable = wantClaude && !hasClaude;
   authSection.className = 'auth-required';
   connectingSection.className = 'connecting-state';
   usageSection.style.display = '';
-  claudeBlock.style.display = hasClaude ? '' : 'none';
+  claudeBlock.style.display = (hasClaude || showClaudeUnavailable) ? '' : 'none';
   codexBlock.style.display = hasCodex ? '' : 'none';
 
   if (hasClaude) {
     renderRateData('', d);
+  }
+  if (showClaudeUnavailable) {
+    renderClaudeUnavailable(d);
   }
   if (hasCodex) {
     renderRateData('codex-', codex);
@@ -1039,6 +1099,7 @@ function updateData(payload) {
 
   setSectionVisible('sec-claude_5h', hasClaude && _visible.claude_5h);
   setSectionVisible('sec-claude_week', hasClaude && _visible.claude_week);
+  setSectionVisible('claude-unavailable', showClaudeUnavailable);
   setSectionVisible('sec-codex_5h', hasCodex && _visible.codex_5h);
   setSectionVisible('sec-codex_week', hasCodex && _visible.codex_week);
   normalizeBorders('claude-block');
@@ -1060,6 +1121,9 @@ function updateData(payload) {
   } else if (claudeLive) {
     srcBadge.textContent = 'Live';
     srcBadge.className = 'badge live';
+  } else if (hasCodex && showClaudeUnavailable) {
+    srcBadge.textContent = 'Codex+Waiting';
+    srcBadge.className = 'badge connecting';
   } else if (hasCodex) {
     srcBadge.textContent = codex.is_live ? 'Codex' : 'Codex cached';
     srcBadge.className = codex.is_live ? 'badge live' : 'badge connecting';
@@ -1255,6 +1319,34 @@ function showAuthError(msg) {
   });
 }
 
+function showAuthInfo(msg) {
+  var loginBtn = document.getElementById('auth-login-btn');
+  var reloginBtn = document.getElementById('relogin-btn');
+  var authErr = document.getElementById('auth-error');
+  var errMsg = document.getElementById('error-message');
+  if (loginBtn) {
+    loginBtn.disabled = false;
+    loginBtn.textContent = 'Check Login';
+  }
+  if (reloginBtn) {
+    reloginBtn.disabled = false;
+    reloginBtn.textContent = 'Check Login';
+  }
+  if (authErr) {
+    authErr.textContent = msg;
+    authErr.className = 'auth-error visible';
+  }
+  if (errMsg) {
+    errMsg.textContent = msg;
+    errMsg.className = 'error-message soft';
+    errMsg.style.display = '';
+  }
+  requestAnimationFrame(function() {
+    var h = document.querySelector('.popover').scrollHeight;
+    window.ipc.postMessage('resize:' + h);
+  });
+}
+
 function startRelogin() {
   var btn = document.getElementById('relogin-btn');
   btn.disabled = true;
@@ -1263,7 +1355,7 @@ function startRelogin() {
   // Re-enable after a few seconds in case it fails
   setTimeout(function() {
     btn.disabled = false;
-    btn.textContent = 'Re-login';
+    btn.textContent = 'Check Login';
   }, 5000);
 }
 

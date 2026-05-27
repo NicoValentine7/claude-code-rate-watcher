@@ -634,11 +634,7 @@ fn main() {
             }
 
             Event::UserEvent(AppEvent::AuthLoginSucceeded) => {
-                diagnostics::event("auth.login.event_succeeded");
-                // Fresh credentials were just written to the keychain. Drop the
-                // auth-failure backoff so the new token is read right away
-                // instead of waiting out AUTH_FAILURE_BACKOFF.
-                api_poller.invalidate_cache();
+                diagnostics::event("auth.login.event_succeeded status_only=true");
                 let statusline_loaded = refresh_statusline(&api_poller);
                 let api_data = api_poller.get_data();
                 render_rate_state(
@@ -649,14 +645,13 @@ fn main() {
                     visible,
                     api_direct_read_enabled,
                 );
-                if should_request_api_refresh(api_direct_read_enabled, statusline_loaded) {
-                    diagnostics::event("auth.login.api_refresh_requested");
-                    request_api_refresh(&api_poller, &proxy, &mut api_refresh_in_flight);
+                let msg = if statusline_loaded {
+                    "Claude Code data refreshed."
                 } else {
-                    diagnostics::event(format!(
-                        "auth.login.api_refresh_skipped api_direct_read={} statusline_loaded={}",
-                        api_direct_read_enabled, statusline_loaded
-                    ));
+                    "Claude Code CLI is logged in, but no fresh rate-limit data is available yet."
+                };
+                if let Ok(json) = serde_json::to_string(msg) {
+                    let _ = webview.evaluate_script(&format!("showAuthInfo({})", json));
                 }
             }
 

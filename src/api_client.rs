@@ -245,13 +245,9 @@ impl ApiPoller {
         data
     }
 
-    /// Invalidate the cache so the next `poll()` actually contacts the API.
-    ///
-    /// After an auth/refresh failure, `store_auth_failure` parks the poller on a
-    /// multi-hour backoff (`AUTH_FAILURE_BACKOFF`). When the user re-authenticates
-    /// (e.g. via the "Login with Claude Code" button), the freshly stored
-    /// credentials must be picked up immediately instead of waiting out that
-    /// backoff — so clear `last_fetch` and any stale statusline freshness flag.
+    /// Clear API cache/backoff in tests that verify recovery after a manual
+    /// credential state change.
+    #[cfg(test)]
     pub fn invalidate_cache(&self) {
         *self.last_fetch.lock().unwrap() = None;
         *self.statusline_fresh.lock().unwrap() = false;
@@ -344,8 +340,8 @@ impl ApiPoller {
         }
 
         diagnostics::event("api.poll.start");
-        let credential = match self.credentials.get_credential() {
-            Some(c) => c,
+        let snapshot = match self.credentials.get_credential_snapshot() {
+            Some(snapshot) => snapshot,
             None => {
                 let mut data = self.data.lock().unwrap();
                 data.auth_missing = true;
@@ -357,6 +353,7 @@ impl ApiPoller {
                 return;
             }
         };
+        let credential = snapshot.credential;
         diagnostics::event(format!(
             "api.poll.credential_found kind={}",
             credential.kind()
@@ -364,7 +361,7 @@ impl ApiPoller {
 
         // Check if token is expired before making API calls
         if let AuthCredential::Bearer(_) = &credential
-            && self.credentials.is_token_expired()
+            && snapshot.token_expired
         {
             diagnostics::event("api.poll.token_expired manual_relogin_required=true");
             self.store_relogin_required("Claude Code login needs refresh", None);
@@ -463,8 +460,9 @@ impl ApiPoller {
                             diagnostics::event("api.usage.auth_status_success retry=true");
                             eprintln!("[api] `claude auth status` succeeded, retrying API call...");
                             // Re-read credential and retry immediately
-                            if let Some(new_cred) = self.credentials.get_credential()
-                                && let Ok(result) = self.http.usage(&new_cred)
+                            if let Some(snapshot) = self.credentials.get_credential_snapshot()
+                                && !snapshot.token_expired
+                                && let Ok(result) = self.http.usage(&snapshot.credential)
                             {
                                 diagnostics::event(format!(
                                     "api.usage.retry_after_auth_status_success {}",
@@ -747,13 +745,14 @@ mod tests {
     }
 
     impl auth::CredentialProvider for FakeCredentials {
-        fn get_credential(&self) -> Option<AuthCredential> {
+        fn get_credential_snapshot(&self) -> Option<auth::CredentialSnapshot> {
             self.credential_calls.fetch_add(1, Ordering::SeqCst);
-            self.credential.clone()
-        }
-
-        fn is_token_expired(&self) -> bool {
-            self.expired.load(Ordering::SeqCst)
+            self.credential
+                .clone()
+                .map(|credential| auth::CredentialSnapshot {
+                    credential,
+                    token_expired: self.expired.load(Ordering::SeqCst),
+                })
         }
 
         fn refresh_session_status(&self) -> bool {

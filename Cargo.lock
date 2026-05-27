@@ -347,7 +347,7 @@ dependencies = [
 
 [[package]]
 name = "claude-code-rate-watcher"
-version = "0.13.11"
+version = "0.13.12"
 dependencies = [
  "chrono",
  "dirs",

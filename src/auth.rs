@@ -22,21 +22,22 @@ impl AuthCredential {
     }
 }
 
+#[derive(Clone)]
+pub struct CredentialSnapshot {
+    pub credential: AuthCredential,
+    pub token_expired: bool,
+}
+
 pub trait CredentialProvider: Send + Sync {
-    fn get_credential(&self) -> Option<AuthCredential>;
-    fn is_token_expired(&self) -> bool;
+    fn get_credential_snapshot(&self) -> Option<CredentialSnapshot>;
     fn refresh_session_status(&self) -> bool;
 }
 
 pub struct KeychainCredentialProvider;
 
 impl CredentialProvider for KeychainCredentialProvider {
-    fn get_credential(&self) -> Option<AuthCredential> {
-        get_credential()
-    }
-
-    fn is_token_expired(&self) -> bool {
-        is_token_expired()
+    fn get_credential_snapshot(&self) -> Option<CredentialSnapshot> {
+        get_credential_snapshot()
     }
 
     fn refresh_session_status(&self) -> bool {
@@ -45,40 +46,48 @@ impl CredentialProvider for KeychainCredentialProvider {
 }
 
 /// Try to obtain authentication credentials from macOS Keychain.
-/// Priority: 1) Claude Code-credentials (Bearer), 2) cookie.claude (Cookie)
-pub fn get_credential() -> Option<AuthCredential> {
+/// Priority: 1) Claude Code-credentials (Bearer), 2) cookie.claude (Cookie).
+/// Bearer token expiry is parsed from the same Keychain read to avoid a second
+/// macOS password prompt for one API poll.
+pub fn get_credential_snapshot() -> Option<CredentialSnapshot> {
     // Try Bearer token first (from `claude setup-token` or normal OAuth flow)
-    if let Some(token) = get_bearer_token() {
+    if let Some(raw) = read_keychain_entry()
+        && let Some(snapshot) = parse_bearer_snapshot(&raw)
+    {
         diagnostics::event("auth.credential found kind=bearer");
-        return Some(AuthCredential::Bearer(token));
+        return Some(snapshot);
     }
 
     // Fallback: cookie-based auth from Claude Desktop
     if let Some(cookie) = get_cookie_header() {
         diagnostics::event("auth.credential found kind=cookie");
-        return Some(AuthCredential::Cookie(cookie));
+        return Some(CredentialSnapshot {
+            credential: AuthCredential::Cookie(cookie),
+            token_expired: false,
+        });
     }
 
     diagnostics::event("auth.credential missing");
     None
 }
 
-/// Check if the stored access token is expired (or about to expire in 5 minutes).
-pub fn is_token_expired() -> bool {
-    let raw = match read_keychain_entry() {
-        Some(r) => r,
-        None => {
-            diagnostics::event("auth.token_expiry missing_keychain_entry");
-            return true;
-        }
-    };
-    let parsed: serde_json::Value = match serde_json::from_str(&raw) {
-        Ok(v) => v,
-        Err(e) => {
-            diagnostics::event(format!("auth.token_expiry parse_error err={}", e));
-            return true;
-        }
-    };
+fn parse_bearer_snapshot(raw: &str) -> Option<CredentialSnapshot> {
+    let parsed: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let token = parsed
+        .get("claudeAiOauth")?
+        .get("accessToken")?
+        .as_str()
+        .map(|s| s.to_string());
+    if token.is_none() {
+        diagnostics::event("auth.bearer missing_access_token");
+    }
+    token.map(|token| CredentialSnapshot {
+        credential: AuthCredential::Bearer(token),
+        token_expired: token_expired_from_parsed(&parsed),
+    })
+}
+
+fn token_expired_from_parsed(parsed: &serde_json::Value) -> bool {
     let expires_at = parsed
         .get("claudeAiOauth")
         .and_then(|o| o.get("expiresAt"))
@@ -104,21 +113,6 @@ pub fn is_token_expired() -> bool {
             true
         }
     }
-}
-
-/// Read OAuth access token from "Claude Code-credentials" keychain entry.
-fn get_bearer_token() -> Option<String> {
-    let raw = read_keychain_entry()?;
-    let parsed: serde_json::Value = serde_json::from_str(&raw).ok()?;
-    let token = parsed
-        .get("claudeAiOauth")?
-        .get("accessToken")?
-        .as_str()
-        .map(|s| s.to_string());
-    if token.is_none() {
-        diagnostics::event("auth.bearer missing_access_token");
-    }
-    token
 }
 
 /// Read session cookie from "cookie.claude" keychain entry.
