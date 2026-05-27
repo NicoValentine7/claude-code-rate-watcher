@@ -9,7 +9,7 @@ Running `claude auth login` from the hidden app process can show repeated macOS 
 ## Decision
 
 - Do not run `claude auth login` invisibly from CCRW.
-- Use `claude auth status` as the lightweight login check from the popover.
+- Use `claude auth status` as the lightweight login check from the popover, and trust the JSON `loggedIn` field rather than the process exit status alone.
 - When Claude Code is logged out, show manual Terminal guidance instead of reading Keychain credentials.
 - Only proceed into Keychain/API Direct Read when Claude Code reports a logged-in status.
 
@@ -21,7 +21,7 @@ Authentication should be explicit and understandable. A menu bar utility should 
 
 - Users may need to run `claude auth login` in Terminal before API Direct Read can work.
 - CCRW avoids Keychain access and API refresh attempts while Claude Code is logged out.
-- If Claude Code changes the behavior of `auth status`, this boundary may need adjustment.
+- If Claude Code changes the JSON shape of `auth status`, this boundary may need adjustment.
 
 ## Verification Expectations
 

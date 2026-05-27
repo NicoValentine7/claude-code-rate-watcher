@@ -298,19 +298,42 @@ pub fn is_claude_logged_in() -> bool {
 
 fn run_claude_auth_status() -> bool {
     let claude_bin = find_claude_binary().unwrap_or_else(|| std::path::PathBuf::from("claude"));
-    let success = std::process::Command::new(&claude_bin)
+    let output = std::process::Command::new(&claude_bin)
         .args(["auth", "status"])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    diagnostics::event(format!(
-        "auth.status checked claude_bin={} success={}",
-        claude_bin.display(),
-        success
-    ));
-    success
+        .output();
+
+    match output {
+        Ok(output) => {
+            let logged_in = parse_claude_auth_status_logged_in(&output.stdout);
+            diagnostics::event(format!(
+                "auth.status checked claude_bin={} status={} stdout_bytes={} stderr_bytes={} logged_in={}",
+                claude_bin.display(),
+                output.status,
+                output.stdout.len(),
+                output.stderr.len(),
+                logged_in
+            ));
+            logged_in
+        }
+        Err(e) => {
+            diagnostics::event(format!(
+                "auth.status failed claude_bin={} err={}",
+                claude_bin.display(),
+                e
+            ));
+            false
+        }
+    }
+}
+
+fn parse_claude_auth_status_logged_in(stdout: &[u8]) -> bool {
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(stdout) else {
+        return false;
+    };
+    value
+        .get("loggedIn")
+        .and_then(|logged_in| logged_in.as_bool())
+        .unwrap_or(false)
 }
 
 fn save_keychain_entry(value: &str) -> Result<(), String> {
@@ -518,5 +541,24 @@ mod keychain {
         _value: &str,
     ) -> Result<(), String> {
         Err("Keychain is only available on macOS".to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_claude_auth_status_logged_in_flag() {
+        assert!(parse_claude_auth_status_logged_in(
+            br#"{"loggedIn":true,"authMethod":"oauth"}"#
+        ));
+        assert!(!parse_claude_auth_status_logged_in(
+            br#"{"loggedIn":false,"authMethod":"none"}"#
+        ));
+        assert!(!parse_claude_auth_status_logged_in(b"not-json"));
+        assert!(!parse_claude_auth_status_logged_in(
+            br#"{"authMethod":"oauth"}"#
+        ));
     }
 }
