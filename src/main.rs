@@ -42,6 +42,7 @@ enum AppEvent {
     ManualRefresh,
     ToggleWindow(String),
     ToggleApiDirectRead,
+    HistoryQuery,
 }
 
 enum ManualRefreshResult {
@@ -163,6 +164,9 @@ fn main() {
                 "manual_refresh" => {
                     diagnostics::event("ipc.manual_refresh");
                     let _ = proxy_ipc.send_event(AppEvent::ManualRefresh);
+                }
+                "history_query" => {
+                    let _ = proxy_ipc.send_event(AppEvent::HistoryQuery);
                 }
                 "check_update" => {
                     let updater_check = updater_ipc.clone();
@@ -628,6 +632,13 @@ fn main() {
             Event::UserEvent(AppEvent::Resize(height)) => {
                 let clamped = height.clamp(100.0, 600.0);
                 window.set_inner_size(LogicalSize::new(POPOVER_WIDTH, clamped));
+            }
+
+            Event::UserEvent(AppEvent::HistoryQuery) => {
+                let buckets = history::recent_buckets_5min();
+                if let Ok(json) = serde_json::to_string(&buckets) {
+                    let _ = webview.evaluate_script(&format!("setHistory({json})"));
+                }
             }
 
             Event::UserEvent(AppEvent::UpdateAvailable(ref info)) => {
