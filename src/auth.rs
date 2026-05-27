@@ -1,10 +1,6 @@
-use std::process::Command;
-use std::time::Duration;
-
 use crate::diagnostics;
+use std::process::Command;
 
-const OAUTH_TOKEN_URL: &str = "https://console.anthropic.com/v1/oauth/token";
-const OAUTH_CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
 const CLAUDE_CODE_KEYCHAIN_SERVICE: &str = "Claude Code-credentials";
 const CLAUDE_CODE_KEYCHAIN_ACCOUNT: &str = "Claude Code-credentials";
 
@@ -29,7 +25,6 @@ impl AuthCredential {
 pub trait CredentialProvider: Send + Sync {
     fn get_credential(&self) -> Option<AuthCredential>;
     fn is_token_expired(&self) -> bool;
-    fn refresh_token(&self) -> Result<String, String>;
     fn refresh_session_status(&self) -> bool;
 }
 
@@ -42,10 +37,6 @@ impl CredentialProvider for KeychainCredentialProvider {
 
     fn is_token_expired(&self) -> bool {
         is_token_expired()
-    }
-
-    fn refresh_token(&self) -> Result<String, String> {
-        refresh_token()
     }
 
     fn refresh_session_status(&self) -> bool {
@@ -113,79 +104,6 @@ pub fn is_token_expired() -> bool {
             true
         }
     }
-}
-
-/// Refresh the OAuth token using the stored refresh token.
-/// Returns Ok(new_access_token) on success, Err(message) on failure.
-pub fn refresh_token() -> Result<String, String> {
-    diagnostics::event("auth.refresh_token start");
-    let raw = read_keychain_entry().ok_or("No keychain entry found")?;
-    let parsed: serde_json::Value =
-        serde_json::from_str(&raw).map_err(|e| format!("Parse error: {}", e))?;
-
-    let oauth = parsed
-        .get("claudeAiOauth")
-        .ok_or("No claudeAiOauth field")?;
-    let refresh_tok = oauth
-        .get("refreshToken")
-        .and_then(|v| v.as_str())
-        .ok_or("No refreshToken found")?;
-
-    eprintln!("[auth] Refreshing OAuth token...");
-
-    let agent = ureq::Agent::new_with_config(
-        ureq::config::Config::builder()
-            .timeout_global(Some(Duration::from_secs(15)))
-            .build(),
-    );
-
-    let mut response = agent
-        .post(OAUTH_TOKEN_URL)
-        .header("Content-Type", "application/json")
-        .send_json(serde_json::json!({
-            "grant_type": "refresh_token",
-            "refresh_token": refresh_tok,
-            "client_id": OAUTH_CLIENT_ID,
-        }))
-        .map_err(|e| format!("Refresh request failed: {}", e))?;
-
-    let body: serde_json::Value = response
-        .body_mut()
-        .read_json()
-        .map_err(|e| format!("Parse refresh response: {}", e))?;
-
-    let new_access = body
-        .get("access_token")
-        .and_then(|v| v.as_str())
-        .ok_or("No access_token in response")?
-        .to_string();
-    let new_refresh = body
-        .get("refresh_token")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string());
-    let new_expires_in = body.get("expires_in").and_then(|v| v.as_i64());
-
-    // Build updated keychain entry
-    let mut full: serde_json::Value = serde_json::from_str(&raw).unwrap();
-    let oauth_obj = full.get_mut("claudeAiOauth").unwrap();
-    oauth_obj["accessToken"] = serde_json::Value::String(new_access.clone());
-    if let Some(rt) = new_refresh {
-        oauth_obj["refreshToken"] = serde_json::Value::String(rt);
-    }
-    if let Some(secs) = new_expires_in {
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as i64;
-        oauth_obj["expiresAt"] = serde_json::Value::Number((now_ms + secs * 1000).into());
-    }
-
-    // Save back to keychain
-    save_keychain_entry(&serde_json::to_string(&full).unwrap())?;
-
-    diagnostics::event("auth.refresh_token success");
-    eprintln!("[auth] Token refreshed successfully");
-    Ok(new_access)
 }
 
 /// Read OAuth access token from "Claude Code-credentials" keychain entry.
@@ -336,14 +254,6 @@ fn parse_claude_auth_status_logged_in(stdout: &[u8]) -> bool {
         .unwrap_or(false)
 }
 
-fn save_keychain_entry(value: &str) -> Result<(), String> {
-    keychain::save_generic_password(
-        CLAUDE_CODE_KEYCHAIN_SERVICE,
-        CLAUDE_CODE_KEYCHAIN_ACCOUNT,
-        value,
-    )
-}
-
 #[cfg(target_os = "macos")]
 mod keychain {
     use std::ffi::{c_char, c_void};
@@ -355,8 +265,6 @@ mod keychain {
     type SecKeychainAttributeList = c_void;
 
     const ERR_SEC_SUCCESS: OsStatus = 0;
-    const ERR_SEC_ITEM_NOT_FOUND: OsStatus = -25300;
-
     #[link(name = "Security", kind = "framework")]
     unsafe extern "C" {
         fn SecKeychainFindGenericPassword(
@@ -368,24 +276,6 @@ mod keychain {
             password_length: *mut u32,
             password_data: *mut *mut c_void,
             item_ref: *mut SecKeychainItemRef,
-        ) -> OsStatus;
-
-        fn SecKeychainAddGenericPassword(
-            keychain: SecKeychainRef,
-            service_name_length: u32,
-            service_name: *const c_char,
-            account_name_length: u32,
-            account_name: *const c_char,
-            password_length: u32,
-            password_data: *const c_void,
-            item_ref: *mut SecKeychainItemRef,
-        ) -> OsStatus;
-
-        fn SecKeychainItemModifyAttributesAndData(
-            item_ref: SecKeychainItemRef,
-            attr_list: *const SecKeychainAttributeList,
-            length: u32,
-            data: *const c_void,
         ) -> OsStatus;
 
         fn SecKeychainItemFreeContent(
@@ -440,90 +330,6 @@ mod keychain {
         result
     }
 
-    pub fn save_generic_password(service: &str, account: &str, value: &str) -> Result<(), String> {
-        let service_len = u32_len(service, "service")?;
-        let account_len = u32_len(account, "account")?;
-        let value_len = u32_len(value, "password")?;
-        let mut password_len = 0_u32;
-        let mut password_data: *mut c_void = ptr::null_mut();
-        let mut item: SecKeychainItemRef = ptr::null_mut();
-
-        let find_status = unsafe {
-            SecKeychainFindGenericPassword(
-                ptr::null_mut(),
-                service_len,
-                service.as_ptr().cast(),
-                account_len,
-                account.as_ptr().cast(),
-                &mut password_len,
-                &mut password_data,
-                &mut item,
-            )
-        };
-
-        unsafe {
-            if !password_data.is_null() {
-                let _ = SecKeychainItemFreeContent(ptr::null_mut(), password_data);
-            }
-        }
-
-        if find_status == ERR_SEC_SUCCESS {
-            let modify_status = unsafe {
-                SecKeychainItemModifyAttributesAndData(
-                    item,
-                    ptr::null(),
-                    value_len,
-                    value.as_ptr().cast(),
-                )
-            };
-            unsafe {
-                if !item.is_null() {
-                    CFRelease(item.cast_const());
-                }
-            }
-            return if modify_status == ERR_SEC_SUCCESS {
-                Ok(())
-            } else {
-                Err(format!(
-                    "Keychain update failed with OSStatus {}",
-                    modify_status
-                ))
-            };
-        }
-
-        unsafe {
-            if !item.is_null() {
-                CFRelease(item.cast_const());
-            }
-        }
-
-        if find_status != ERR_SEC_ITEM_NOT_FOUND {
-            return Err(format!(
-                "Keychain lookup failed with OSStatus {}",
-                find_status
-            ));
-        }
-
-        let add_status = unsafe {
-            SecKeychainAddGenericPassword(
-                ptr::null_mut(),
-                service_len,
-                service.as_ptr().cast(),
-                account_len,
-                account.as_ptr().cast(),
-                value_len,
-                value.as_ptr().cast(),
-                ptr::null_mut(),
-            )
-        };
-
-        if add_status == ERR_SEC_SUCCESS {
-            Ok(())
-        } else {
-            Err(format!("Keychain add failed with OSStatus {}", add_status))
-        }
-    }
-
     fn u32_len(value: &str, label: &str) -> Result<u32, String> {
         u32::try_from(value.len()).map_err(|_| format!("Keychain {} is too large", label))
     }
@@ -532,14 +338,6 @@ mod keychain {
 #[cfg(not(target_os = "macos"))]
 mod keychain {
     pub fn read_generic_password(_service: &str, _account: &str) -> Result<String, String> {
-        Err("Keychain is only available on macOS".to_string())
-    }
-
-    pub fn save_generic_password(
-        _service: &str,
-        _account: &str,
-        _value: &str,
-    ) -> Result<(), String> {
         Err("Keychain is only available on macOS".to_string())
     }
 }

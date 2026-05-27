@@ -366,40 +366,9 @@ impl ApiPoller {
         if let AuthCredential::Bearer(_) = &credential
             && self.credentials.is_token_expired()
         {
-            diagnostics::event("api.poll.token_expired refresh_attempt=true");
-            eprintln!("[api] Token expired, attempting refresh...");
-            match self.credentials.refresh_token() {
-                Ok(_) => {
-                    diagnostics::event("api.poll.token_refresh_success");
-                    eprintln!("[api] Token refreshed, retrying with new credential");
-                    // Re-read credential after refresh
-                    if let Some(new_cred) = self.credentials.get_credential() {
-                        diagnostics::event(format!(
-                            "api.poll.retry_after_refresh kind={}",
-                            new_cred.kind()
-                        ));
-                        self.try_fetch(&new_cred);
-                        return;
-                    }
-                }
-                Err(e) => {
-                    diagnostics::event(format!(
-                        "api.poll.token_refresh_failed err={}",
-                        diagnostics::preview(&e, 180)
-                    ));
-                    eprintln!("[api] Token refresh failed: {}", e);
-                    let mut data = self.data.lock().unwrap();
-                    data.auth_missing = true;
-                    data.is_live = false;
-                    data.error_message = Some("Token refresh failed".into());
-                    data.error_detail = Some(e);
-                    data.retry_count += 1;
-                    data.suggest_relogin = true;
-                    drop(data);
-                    self.store_auth_failure();
-                    return;
-                }
-            }
+            diagnostics::event("api.poll.token_expired manual_relogin_required=true");
+            self.store_relogin_required("Claude Code login needs refresh", None);
+            return;
         }
 
         self.try_fetch(&credential);
@@ -432,8 +401,21 @@ impl ApiPoller {
         ));
     }
 
+    fn store_relogin_required(&self, message: &str, detail: Option<String>) {
+        let mut data = self.data.lock().unwrap();
+        data.auth_missing = true;
+        data.is_live = false;
+        data.error_message = Some(message.to_string());
+        data.error_detail = detail;
+        data.retry_count += 1;
+        data.retry_at = None;
+        data.suggest_relogin = true;
+        drop(data);
+        self.store_auth_failure();
+    }
+
     fn try_fetch(&self, credential: &AuthCredential) {
-        let mut effective_credential = credential.clone();
+        let effective_credential = credential.clone();
         diagnostics::event(format!(
             "api.try_fetch.start credential_kind={}",
             effective_credential.kind()
@@ -460,23 +442,12 @@ impl ApiPoller {
                 );
 
                 if err.is_auth_error {
-                    // Try refresh and retry once
-                    if matches!(&effective_credential, AuthCredential::Bearer(_))
-                        && self.credentials.refresh_token().is_ok()
-                        && let Some(new_cred) = self.credentials.get_credential()
-                    {
-                        diagnostics::event("api.usage.auth_error refresh_success retry=true");
-                        effective_credential = new_cred.clone();
-                        if let Ok(result) = self.http.usage(&new_cred) {
-                            diagnostics::event(format!(
-                                "api.usage.retry_success {}",
-                                result.diagnostic_summary()
-                            ));
-                            self.store_success(result, ClaudeDataSource::Api);
-                            return;
-                        }
-                        diagnostics::event("api.usage.retry_failed");
-                    }
+                    diagnostics::event("api.usage.auth_error manual_relogin_required=true");
+                    self.store_relogin_required(
+                        "Claude Code login needs refresh",
+                        Some(err.detail),
+                    );
+                    return;
                 }
 
                 if err.is_rate_limited {
@@ -555,40 +526,14 @@ impl ApiPoller {
                     eprintln!("[api] Haiku probe failed: {} — {}", err.message, err.detail);
 
                     if err.is_auth_error {
-                        // Last resort: try refresh
-                        match self.credentials.refresh_token() {
-                            Ok(_) => {
-                                diagnostics::event(
-                                    "api.haiku_probe.auth_error refresh_success retry=true",
-                                );
-                                if let Some(AuthCredential::Bearer(new_token)) =
-                                    self.credentials.get_credential()
-                                    && let Ok(result) = self.http.haiku_probe(&new_token)
-                                {
-                                    diagnostics::event(format!(
-                                        "api.haiku_probe.retry_success {}",
-                                        result.diagnostic_summary()
-                                    ));
-                                    self.store_success(result, ClaudeDataSource::Api);
-                                    return;
-                                }
-                                diagnostics::event("api.haiku_probe.retry_failed");
-                            }
-                            Err(e) => {
-                                diagnostics::event(format!(
-                                    "api.haiku_probe.refresh_failed err={}",
-                                    diagnostics::preview(&e, 180)
-                                ));
-                                eprintln!("[api] Refresh failed after Haiku 401: {}", e);
-                                let mut data = self.data.lock().unwrap();
-                                data.auth_missing = true;
-                                data.is_live = false;
-                                data.error_message = Some("Login required".into());
-                                data.error_detail = Some(format!("Refresh failed: {}", e));
-                                data.retry_count += 1;
-                                return;
-                            }
-                        }
+                        diagnostics::event(
+                            "api.haiku_probe.auth_error manual_relogin_required=true",
+                        );
+                        self.store_relogin_required(
+                            "Claude Code login needs refresh",
+                            Some(err.detail),
+                        );
+                        return;
                     }
 
                     // Both methods failed with non-auth error
@@ -777,9 +722,7 @@ mod tests {
     struct FakeCredentials {
         credential: Option<AuthCredential>,
         expired: AtomicBool,
-        refresh_error: Option<String>,
         credential_calls: AtomicUsize,
-        refresh_calls: AtomicUsize,
         status_logged_in: AtomicBool,
     }
 
@@ -788,16 +731,9 @@ mod tests {
             Self {
                 credential,
                 expired: AtomicBool::new(expired),
-                refresh_error: None,
                 credential_calls: AtomicUsize::new(0),
-                refresh_calls: AtomicUsize::new(0),
                 status_logged_in: AtomicBool::new(true),
             }
-        }
-
-        fn with_refresh_error(mut self, error: &str) -> Self {
-            self.refresh_error = Some(error.to_string());
-            self
         }
 
         /// Simulate the user re-authenticating: the stored token is fresh again.
@@ -818,14 +754,6 @@ mod tests {
 
         fn is_token_expired(&self) -> bool {
             self.expired.load(Ordering::SeqCst)
-        }
-
-        fn refresh_token(&self) -> Result<String, String> {
-            self.refresh_calls.fetch_add(1, Ordering::SeqCst);
-            if let Some(error) = &self.refresh_error {
-                return Err(error.clone());
-            }
-            Ok("refreshed-token".to_string())
         }
 
         fn refresh_session_status(&self) -> bool {
@@ -1002,11 +930,11 @@ mod tests {
     }
 
     #[test]
-    fn token_refresh_failure_backs_off_before_retrying_keychain() {
-        let credentials = Arc::new(
-            FakeCredentials::new(Some(AuthCredential::Bearer("token".to_string())), true)
-                .with_refresh_error("refresh failed"),
-        );
+    fn expired_token_backs_off_without_refreshing_keychain() {
+        let credentials = Arc::new(FakeCredentials::new(
+            Some(AuthCredential::Bearer("token".to_string())),
+            true,
+        ));
         let http = Arc::new(FakeHttp {
             usage_calls: AtomicUsize::new(0),
             data: ApiRateLimitData::default(),
@@ -1021,13 +949,16 @@ mod tests {
 
         let data = poller.get_data();
         assert!(data.auth_missing);
-        assert_eq!(data.error_message.as_deref(), Some("Token refresh failed"));
+        assert_eq!(
+            data.error_message.as_deref(),
+            Some("Claude Code login needs refresh")
+        );
         assert!(data.suggest_relogin);
-        assert_eq!(credentials.refresh_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(credentials.credential_calls.load(Ordering::SeqCst), 1);
 
         poller.poll();
 
-        assert_eq!(credentials.refresh_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(credentials.credential_calls.load(Ordering::SeqCst), 1);
         assert_eq!(http.usage_calls.load(Ordering::SeqCst), 0);
     }
 
@@ -1063,11 +994,11 @@ mod tests {
 
     #[test]
     fn relogin_recovers_after_auth_failure_backoff() {
-        // Expired token + failing refresh → auth_missing and a long backoff.
-        let credentials = Arc::new(
-            FakeCredentials::new(Some(AuthCredential::Bearer("token".to_string())), true)
-                .with_refresh_error("refresh failed"),
-        );
+        // Expired token → auth_missing and a long backoff without app-side refresh.
+        let credentials = Arc::new(FakeCredentials::new(
+            Some(AuthCredential::Bearer("token".to_string())),
+            true,
+        ));
         let http = Arc::new(FakeHttp {
             usage_calls: AtomicUsize::new(0),
             data: ApiRateLimitData {
@@ -1084,7 +1015,7 @@ mod tests {
 
         poller.poll();
         assert!(poller.get_data().auth_missing);
-        assert_eq!(credentials.refresh_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(credentials.credential_calls.load(Ordering::SeqCst), 1);
 
         // The user re-authenticates: the stored token is valid again. Without
         // invalidating the cache, the backoff still gates polling, so the fresh
