@@ -122,50 +122,24 @@ fn main() {
                     diagnostics::event("ipc.auth_login");
                     let proxy_auth = proxy_ipc.clone();
                     std::thread::spawn(move || {
-                        let claude_bin = auth::find_claude_binary()
-                            .unwrap_or_else(|| std::path::PathBuf::from("claude"));
-                        diagnostics::event(format!(
-                            "auth.login.start claude_bin={}",
-                            claude_bin.display()
-                        ));
-                        eprintln!("[auth] Running: {} auth login", claude_bin.display());
-                        match std::process::Command::new(&claude_bin)
-                            .args(["auth", "login"])
-                            .output()
-                        {
-                            Ok(output) if output.status.success() => {
-                                diagnostics::event(format!(
-                                    "auth.login.success status={} stdout_bytes={} stderr_bytes={}",
-                                    output.status,
-                                    output.stdout.len(),
-                                    output.stderr.len()
-                                ));
-                                eprintln!("[auth] Login succeeded");
-                                let _ = proxy_auth.send_event(AppEvent::AuthLoginSucceeded);
-                            }
-                            Ok(output) => {
-                                let stderr = String::from_utf8_lossy(&output.stderr);
-                                diagnostics::event(format!(
-                                    "auth.login.failure status={} stdout_bytes={} stderr_bytes={}",
-                                    output.status,
-                                    output.stdout.len(),
-                                    output.stderr.len()
-                                ));
-                                eprintln!("[auth] Login failed: {}", stderr);
-                                let _ = proxy_auth.send_event(AppEvent::AuthLoginFailed(
-                                    stderr.trim().to_string(),
-                                ));
-                            }
-                            Err(e) => {
-                                diagnostics::event(format!("auth.login.spawn_error err={}", e));
-                                eprintln!("[auth] Failed to run claude: {}", e);
-                                let msg = if e.kind() == std::io::ErrorKind::NotFound {
-                                    "Claude Code CLI not found. Install it first.".to_string()
-                                } else {
-                                    format!("Failed to start login: {}", e)
-                                };
-                                let _ = proxy_auth.send_event(AppEvent::AuthLoginFailed(msg));
-                            }
+                        if auth::find_claude_binary().is_none() {
+                            diagnostics::event("auth.login.check_failed claude_binary_missing");
+                            let _ = proxy_auth.send_event(AppEvent::AuthLoginFailed(
+                                "Claude Code CLI not found. Install it first.".to_string(),
+                            ));
+                            return;
+                        }
+
+                        diagnostics::event("auth.login.check_status_only");
+                        if auth::is_claude_logged_in() {
+                            diagnostics::event("auth.login.status_verified");
+                            let _ = proxy_auth.send_event(AppEvent::AuthLoginSucceeded);
+                        } else {
+                            diagnostics::event("auth.login.manual_required");
+                            let _ = proxy_auth.send_event(AppEvent::AuthLoginFailed(
+                                "Run `claude auth login` in Terminal, then click Check Login."
+                                    .to_string(),
+                            ));
                         }
                     });
                 }

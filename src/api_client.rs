@@ -328,6 +328,21 @@ impl ApiPoller {
             }
         }
 
+        if !self.credentials.refresh_session_status() {
+            diagnostics::event("api.poll.auth_missing claude_status_logged_out");
+            let mut data = self.data.lock().unwrap();
+            data.auth_missing = true;
+            data.is_live = false;
+            data.error_message = Some("Claude Code is logged out".into());
+            data.error_detail = None;
+            data.retry_count += 1;
+            data.retry_at = None;
+            data.suggest_relogin = true;
+            drop(data);
+            self.store_auth_failure();
+            return;
+        }
+
         diagnostics::event("api.poll.start");
         let credential = match self.credentials.get_credential() {
             Some(c) => c,
@@ -765,6 +780,7 @@ mod tests {
         refresh_error: Option<String>,
         credential_calls: AtomicUsize,
         refresh_calls: AtomicUsize,
+        status_logged_in: AtomicBool,
     }
 
     impl FakeCredentials {
@@ -775,6 +791,7 @@ mod tests {
                 refresh_error: None,
                 credential_calls: AtomicUsize::new(0),
                 refresh_calls: AtomicUsize::new(0),
+                status_logged_in: AtomicBool::new(true),
             }
         }
 
@@ -786,6 +803,10 @@ mod tests {
         /// Simulate the user re-authenticating: the stored token is fresh again.
         fn set_expired(&self, expired: bool) {
             self.expired.store(expired, Ordering::SeqCst);
+        }
+
+        fn set_status_logged_in(&self, logged_in: bool) {
+            self.status_logged_in.store(logged_in, Ordering::SeqCst);
         }
     }
 
@@ -808,7 +829,7 @@ mod tests {
         }
 
         fn refresh_session_status(&self) -> bool {
-            true
+            self.status_logged_in.load(Ordering::SeqCst)
         }
     }
 
@@ -909,6 +930,35 @@ mod tests {
         poller.poll();
 
         assert_eq!(credentials.credential_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn poll_skips_keychain_when_claude_status_is_logged_out() {
+        let credentials = Arc::new(FakeCredentials::new(
+            Some(AuthCredential::Bearer("token".to_string())),
+            false,
+        ));
+        credentials.set_status_logged_in(false);
+        let http = Arc::new(FakeHttp {
+            usage_calls: AtomicUsize::new(0),
+            data: ApiRateLimitData::default(),
+        });
+        let poller = ApiPoller::new_with_dependencies(
+            credentials.clone(),
+            http.clone(),
+            BackoffPolicy::default(),
+        );
+
+        poller.poll();
+
+        let data = poller.get_data();
+        assert_eq!(credentials.credential_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(http.usage_calls.load(Ordering::SeqCst), 0);
+        assert!(data.auth_missing);
+        assert_eq!(
+            data.error_message.as_deref(),
+            Some("Claude Code is logged out")
+        );
     }
 
     #[test]

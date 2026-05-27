@@ -292,6 +292,10 @@ pub fn find_claude_binary() -> Option<std::path::PathBuf> {
     None
 }
 
+pub fn is_claude_logged_in() -> bool {
+    run_claude_auth_status()
+}
+
 fn run_claude_auth_status() -> bool {
     let claude_bin = find_claude_binary().unwrap_or_else(|| std::path::PathBuf::from("claude"));
     let success = std::process::Command::new(&claude_bin)

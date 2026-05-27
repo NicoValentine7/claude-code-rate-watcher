@@ -617,11 +617,11 @@
       <div class="auth-icon">&#x1F511;</div>
       <div class="auth-title">Login Required</div>
       <div class="auth-desc">
-        Claude Code login is needed to fetch<br>
-        your rate limit data.
+        Run <code>claude auth login</code><br>
+        in Terminal, then check again.
       </div>
       <button class="auth-btn" id="auth-login-btn" onclick="startAuthLogin()">
-        Login with Claude Code
+        Check Login
       </button>
       <div class="auth-error" id="auth-error"></div>
     </div>
@@ -1236,7 +1236,7 @@ function startAuthLogin() {
   var btn = document.getElementById('auth-login-btn');
   var errEl = document.getElementById('auth-error');
   btn.disabled = true;
-  btn.textContent = 'Opening browser...';
+  btn.textContent = 'Checking...';
   errEl.className = 'auth-error';
   errEl.textContent = '';
   window.ipc.postMessage('auth_login');
@@ -1246,7 +1246,7 @@ function showAuthError(msg) {
   var btn = document.getElementById('auth-login-btn');
   var errEl = document.getElementById('auth-error');
   btn.disabled = false;
-  btn.textContent = 'Login with Claude Code';
+  btn.textContent = 'Check Login';
   errEl.textContent = msg;
   errEl.className = 'auth-error visible';
   requestAnimationFrame(function() {
@@ -1258,7 +1258,7 @@ function showAuthError(msg) {
 function startRelogin() {
   var btn = document.getElementById('relogin-btn');
   btn.disabled = true;
-  btn.textContent = 'Opening browser...';
+  btn.textContent = 'Checking...';
   window.ipc.postMessage('auth_login');
   // Re-enable after a few seconds in case it fails
   setTimeout(function() {
