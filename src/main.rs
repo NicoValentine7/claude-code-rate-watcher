@@ -1,5 +1,6 @@
 mod api_client;
 mod app_bundle;
+mod atomic_file;
 mod auth;
 mod autolaunch;
 mod codex_rate;
@@ -12,6 +13,7 @@ mod notification;
 mod rate_state;
 mod single_instance;
 mod statusline;
+mod sync_outbox;
 mod tray;
 mod updater;
 
@@ -371,7 +373,7 @@ fn main() {
             codex_cache.invalidate();
             let statusline_loaded = refresh_statusline(&api_poller);
             let api_data = api_poller.get_data();
-            let effective_pct = render_rate_state(
+            let (effective_pct, _) = render_rate_state(
                 &webview,
                 &tray_app,
                 &mut codex_cache,
@@ -437,7 +439,7 @@ fn main() {
                             data.diagnostic_summary()
                         ));
                         api_poller.set_statusline_data(data.clone());
-                        let effective_pct = render_rate_state(
+                        let (effective_pct, _) = render_rate_state(
                             &webview,
                             &tray_app,
                             &mut codex_cache,
@@ -489,7 +491,9 @@ fn main() {
             Event::UserEvent(AppEvent::TimerTick) => {
                 let statusline_loaded = refresh_statusline(&api_poller);
                 let api_data = api_poller.get_data();
-                render_rate_state(
+                // Reuse the codex data render_rate_state already loaded — avoids
+                // a second `load_latest()` filesystem scan on every tick.
+                let (_, codex_data) = render_rate_state(
                     &webview,
                     &tray_app,
                     &mut codex_cache,
@@ -497,7 +501,6 @@ fn main() {
                     visible,
                     api_direct_read_enabled,
                 );
-                let codex_data = codex_cache.load_latest();
                 if history_recorder.maybe_record(
                     &api_data,
                     codex_data.as_ref(),
@@ -514,7 +517,7 @@ fn main() {
 
             Event::UserEvent(AppEvent::CodexRefreshTick) => {
                 let api_data = api_poller.get_data();
-                let effective_pct = render_rate_state(
+                let (effective_pct, _) = render_rate_state(
                     &webview,
                     &tray_app,
                     &mut codex_cache,
@@ -801,7 +804,7 @@ fn render_rate_state(
     api_data: &api_client::ApiRateLimitData,
     visible: config::VisibleWindows,
     api_direct_read_enabled: bool,
-) -> u32 {
+) -> (u32, Option<codex_rate::CodexRateLimitData>) {
     let codex_data = codex_cache.load_latest();
     let menu_bar = rate_state::menu_bar_summary_for_visible(api_data, codex_data.as_ref(), visible);
     tray_app.update_percent(menu_bar.percent);
@@ -813,7 +816,9 @@ fn render_rate_state(
         visible,
         api_direct_read_enabled,
     );
-    menu_bar.percent
+    // Return the loaded codex data so callers (e.g. the TimerTick history hook)
+    // can reuse it instead of calling `load_latest()` a second time.
+    (menu_bar.percent, codex_data)
 }
 
 #[derive(Debug)]

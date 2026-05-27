@@ -1309,6 +1309,9 @@ function toggleHistory() {
   panel.style.display = show ? 'block' : 'none';
   toggle.classList.toggle('open', show);
   if (show) {
+    // Clear stale data so we show the empty state until fresh data arrives,
+    // rather than briefly flashing the previous open's chart.
+    _historyBuckets = [];
     window.ipc.postMessage('history_query');
     renderHistoryChart();
   }

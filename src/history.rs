@@ -10,14 +10,15 @@
 //! - [`HistoryRecorder`]: appends raw samples to a ~7-day JSONL ring buffer.
 //! - [`bucketize`] + [`HistoryBucket`]: aggregate raw samples into time buckets,
 //!   taking the most recent non-null reading per field.
-//! - [`SyncOutbox`]: on-disk queue of buckets awaiting a future sync, with
-//!   append / read (corrupt-line tolerant) / ack.
+//!
+//! The on-disk sync queue for those buckets lives in [`crate::sync_outbox`].
 //!
 //! Recording runs only on the single event-loop thread, so file access needs no
 //! cross-thread locking.
 
 use std::collections::BTreeMap;
 use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -40,7 +41,10 @@ const MAX_BUFFER_LINES: usize = 20_160;
 const PRUNE_EVERY: u32 = 256;
 
 const BUFFER_FILE_NAME: &str = "history-buffer.jsonl";
-const OUTBOX_FILE_NAME: &str = "history-outbox.jsonl";
+
+/// Owner-only permission for the buffer file (no secrets, but consistent with
+/// `config.json`).
+const BUFFER_FILE_MODE: u32 = 0o600;
 
 /// Bucket granularities in seconds: 5 minutes for recent detail, 1 hour for
 /// longer ranges.
@@ -168,17 +172,24 @@ pub fn bucketize(samples: &[HistorySample], granularity_sec: i64) -> Vec<History
         .into_iter()
         .map(|(bucket_start, mut items)| {
             items.sort_by_key(|(epoch, _)| *epoch);
+            // `observed_at` is the latest sample folded into the window. `items`
+            // is non-empty (only created on push) and now sorted ascending.
+            let observed_at = items
+                .last()
+                .map(|(_, sample)| sample.observed_at.clone())
+                .unwrap_or_default();
             let mut bucket = HistoryBucket {
                 bucket_start,
                 granularity_sec,
-                observed_at: String::new(),
+                observed_at,
                 claude_5h: None,
                 claude_week: None,
                 codex_5h: None,
                 codex_week: None,
             };
+            // Each field independently takes the most recent non-null reading,
+            // so a later null never erases an earlier value.
             for (_, sample) in &items {
-                bucket.observed_at = sample.observed_at.clone();
                 if sample.claude_5h.is_some() {
                     bucket.claude_5h = sample.claude_5h;
                 }
@@ -202,9 +213,18 @@ pub fn to_jsonl_line(sample: &HistorySample) -> Result<String, serde_json::Error
     serde_json::to_string(sample)
 }
 
+/// Hard cap on how large a buffer file we will read into memory on the
+/// event-loop thread. Normal operation tops out near 3.5 MB; anything far
+/// larger is treated as corrupt/foreign and skipped rather than blocking the UI.
+const MAX_READ_BYTES: u64 = 16 * 1024 * 1024;
+
 /// Reads up to `limit` most-recent raw samples from `path`, skipping corrupt
-/// lines. Used by the popover chart. Returns oldest-first.
+/// lines. Used by the popover chart. Returns oldest-first. Refuses to read a
+/// pathologically large file (see [`MAX_READ_BYTES`]).
 pub fn read_recent_samples(path: &Path, limit: usize) -> Vec<HistorySample> {
+    if std::fs::metadata(path).is_ok_and(|meta| meta.len() > MAX_READ_BYTES) {
+        return Vec::new();
+    }
     let Ok(content) = std::fs::read_to_string(path) else {
         return Vec::new();
     };
@@ -235,7 +255,7 @@ pub fn buffer_path() -> Option<PathBuf> {
     config_subpath(BUFFER_FILE_NAME)
 }
 
-fn config_subpath(file_name: &str) -> Option<PathBuf> {
+pub(crate) fn config_subpath(file_name: &str) -> Option<PathBuf> {
     dirs::config_dir().map(|dir| dir.join("claude-code-rate-watcher").join(file_name))
 }
 
@@ -328,7 +348,7 @@ impl HistoryRecorder {
     fn append(&mut self, sample: &HistorySample) -> Result<(), String> {
         let path = self
             .path
-            .clone()
+            .as_ref()
             .ok_or_else(|| "history buffer path unavailable".to_string())?;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
@@ -338,7 +358,8 @@ impl HistoryRecorder {
         let mut file = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open(&path)
+            .mode(BUFFER_FILE_MODE)
+            .open(path)
             .map_err(|e| format!("failed to open history buffer: {e}"))?;
         writeln!(file, "{line}").map_err(|e| format!("failed to append history: {e}"))?;
 
@@ -347,113 +368,9 @@ impl HistoryRecorder {
             self.appends_since_prune = 0;
             // Pruning is best-effort: a failure here must not drop the sample
             // we just recorded.
-            let _ = prune_file(&path, self.max_lines);
+            let _ = prune_file(path, self.max_lines);
         }
         Ok(())
-    }
-}
-
-/// On-disk queue of aggregated buckets awaiting a future cloud sync. Stored as
-/// JSONL, separate from the raw buffer. Not wired to any network in this phase.
-/// The file contains no secrets, so corrupt lines are skipped on read.
-///
-/// Tested building block for the cloud-sync phase (#6); intentionally not yet
-/// connected to any code path, per the local-first PR1 plan from the design
-/// review.
-#[allow(dead_code)]
-#[derive(Debug)]
-pub struct SyncOutbox {
-    path: PathBuf,
-}
-
-#[allow(dead_code)]
-impl SyncOutbox {
-    pub fn new(path: PathBuf) -> Self {
-        Self { path }
-    }
-
-    /// Default outbox path next to `config.json`.
-    pub fn default_path() -> Option<PathBuf> {
-        config_subpath(OUTBOX_FILE_NAME)
-    }
-
-    /// Appends buckets as JSONL lines.
-    pub fn append(&self, buckets: &[HistoryBucket]) -> Result<(), String> {
-        if buckets.is_empty() {
-            return Ok(());
-        }
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("failed to create outbox dir: {e}"))?;
-        }
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)
-            .map_err(|e| format!("failed to open outbox: {e}"))?;
-        for bucket in buckets {
-            let line = serde_json::to_string(bucket)
-                .map_err(|e| format!("failed to serialize bucket: {e}"))?;
-            writeln!(file, "{line}").map_err(|e| format!("failed to append outbox: {e}"))?;
-        }
-        Ok(())
-    }
-
-    /// Reads all pending buckets, skipping corrupt lines.
-    pub fn read_pending(&self) -> Vec<HistoryBucket> {
-        self.read_with_diagnostics().0
-    }
-
-    /// Reads pending buckets and the count of corrupt lines that were skipped.
-    pub fn read_with_diagnostics(&self) -> (Vec<HistoryBucket>, usize) {
-        let Ok(content) = std::fs::read_to_string(&self.path) else {
-            return (Vec::new(), 0);
-        };
-        let mut ok = Vec::new();
-        let mut corrupt = 0usize;
-        for line in content.lines() {
-            if line.trim().is_empty() {
-                continue;
-            }
-            match serde_json::from_str::<HistoryBucket>(line) {
-                Ok(bucket) => ok.push(bucket),
-                Err(_) => corrupt += 1,
-            }
-        }
-        (ok, corrupt)
-    }
-
-    /// Acknowledges (removes) every bucket of `granularity_sec` whose
-    /// `bucket_start` is `<= bucket_start_hwm`, keeping the rest. Used after a
-    /// successful (possibly partial) sync. Rewrites the file atomically.
-    pub fn ack_through(&self, granularity_sec: i64, bucket_start_hwm: i64) -> Result<(), String> {
-        let (pending, _) = self.read_with_diagnostics();
-        let survivors: Vec<HistoryBucket> = pending
-            .into_iter()
-            .filter(|bucket| {
-                !(bucket.granularity_sec == granularity_sec
-                    && bucket.bucket_start <= bucket_start_hwm)
-            })
-            .collect();
-        self.rewrite(&survivors)
-    }
-
-    fn rewrite(&self, buckets: &[HistoryBucket]) -> Result<(), String> {
-        if buckets.is_empty() {
-            if self.path.exists() {
-                std::fs::remove_file(&self.path)
-                    .map_err(|e| format!("failed to clear outbox: {e}"))?;
-            }
-            return Ok(());
-        }
-        let mut body = String::new();
-        for bucket in buckets {
-            body.push_str(
-                &serde_json::to_string(bucket).map_err(|e| format!("failed to serialize: {e}"))?,
-            );
-            body.push('\n');
-        }
-        write_atomic(&self.path, body.as_bytes())
     }
 }
 
@@ -470,26 +387,7 @@ fn prune_file(path: &Path, max_lines: usize) -> Result<(), String> {
     let kept = trim_to_capacity(lines, max_lines);
     let mut body = kept.join("\n");
     body.push('\n');
-    write_atomic(path, body.as_bytes())
-}
-
-/// Atomic write via a sibling temp file + rename. Mirrors `config::write_atomic`.
-fn write_atomic(path: &Path, content: &[u8]) -> Result<(), String> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| "cannot find buffer parent".to_string())?;
-    let mut tmp = tempfile::Builder::new()
-        .prefix(".ccrw-history.")
-        .tempfile_in(parent)
-        .map_err(|e| format!("failed to create history temp file: {e}"))?;
-    tmp.write_all(content)
-        .map_err(|e| format!("failed to write history temp file: {e}"))?;
-    tmp.as_file_mut()
-        .sync_all()
-        .map_err(|e| format!("failed to sync history temp file: {e}"))?;
-    tmp.persist(path)
-        .map_err(|e| format!("failed to replace history buffer: {}", e.error))?;
-    Ok(())
+    crate::atomic_file::write_atomic(path, body.as_bytes())
 }
 
 #[cfg(test)]
@@ -736,92 +634,40 @@ mod tests {
     }
 
     #[test]
-    fn outbox_append_read_round_trips() {
-        let dir = tempfile::tempdir().unwrap();
-        let outbox = SyncOutbox::new(dir.path().join("outbox.jsonl"));
-        let buckets = bucketize(
-            &[sample("2026-05-27T04:00:10Z", Some(10), None, None)],
-            BUCKET_5MIN_SEC,
+    fn bucketize_preserves_codex_week_across_a_later_null() {
+        // codex_week is set early then null later; the other fields move forward.
+        // Confirms all four fields share the latest-non-null rule (the helper
+        // above hard-codes codex_week: None, so this uses explicit literals).
+        let samples = vec![
+            HistorySample {
+                observed_at: "2026-05-27T04:00:10Z".into(),
+                claude_5h: None,
+                claude_week: None,
+                codex_5h: None,
+                codex_week: Some(55),
+                claude_live: false,
+                codex_live: true,
+            },
+            HistorySample {
+                observed_at: "2026-05-27T04:01:10Z".into(),
+                claude_5h: Some(7),
+                claude_week: None,
+                codex_5h: None,
+                codex_week: None,
+                claude_live: true,
+                codex_live: false,
+            },
+        ];
+
+        let buckets = bucketize(&samples, BUCKET_5MIN_SEC);
+
+        assert_eq!(buckets.len(), 1);
+        assert_eq!(
+            buckets[0].codex_week,
+            Some(55),
+            "earlier codex_week must survive a later null"
         );
-
-        outbox.append(&buckets).unwrap();
-        let pending = outbox.read_pending();
-        assert_eq!(pending, buckets);
-    }
-
-    #[test]
-    fn outbox_read_skips_corrupt_lines_and_counts_them() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("outbox.jsonl");
-        let good = serde_json::to_string(&HistoryBucket {
-            bucket_start: 300,
-            granularity_sec: BUCKET_5MIN_SEC,
-            observed_at: "2026-05-27T04:00:10Z".into(),
-            claude_5h: Some(5),
-            claude_week: None,
-            codex_5h: None,
-            codex_week: None,
-        })
-        .unwrap();
-        std::fs::write(&path, format!("{good}\nnot json\n{good}\n")).unwrap();
-
-        let outbox = SyncOutbox::new(path);
-        let (pending, corrupt) = outbox.read_with_diagnostics();
-        assert_eq!(pending.len(), 2);
-        assert_eq!(corrupt, 1);
-    }
-
-    #[test]
-    fn outbox_ack_removes_through_hwm_and_keeps_the_rest() {
-        let dir = tempfile::tempdir().unwrap();
-        let outbox = SyncOutbox::new(dir.path().join("outbox.jsonl"));
-        let mk = |start: i64| HistoryBucket {
-            bucket_start: start,
-            granularity_sec: BUCKET_5MIN_SEC,
-            observed_at: "2026-05-27T04:00:00Z".into(),
-            claude_5h: Some(1),
-            claude_week: None,
-            codex_5h: None,
-            codex_week: None,
-        };
-        outbox.append(&[mk(0), mk(300), mk(600)]).unwrap();
-
-        // Ack through bucket_start=300 (partial sync of the first two).
-        outbox.ack_through(BUCKET_5MIN_SEC, 300).unwrap();
-
-        let pending = outbox.read_pending();
-        assert_eq!(pending.len(), 1);
-        assert_eq!(pending[0].bucket_start, 600);
-    }
-
-    #[test]
-    fn outbox_ack_only_affects_matching_granularity() {
-        let dir = tempfile::tempdir().unwrap();
-        let outbox = SyncOutbox::new(dir.path().join("outbox.jsonl"));
-        let five = HistoryBucket {
-            bucket_start: 300,
-            granularity_sec: BUCKET_5MIN_SEC,
-            observed_at: "t".into(),
-            claude_5h: Some(1),
-            claude_week: None,
-            codex_5h: None,
-            codex_week: None,
-        };
-        let hour = HistoryBucket {
-            bucket_start: 0,
-            granularity_sec: BUCKET_1HOUR_SEC,
-            observed_at: "t".into(),
-            claude_5h: Some(2),
-            claude_week: None,
-            codex_5h: None,
-            codex_week: None,
-        };
-        outbox.append(&[five, hour.clone()]).unwrap();
-
-        // Ack all 5-min buckets; the 1-hour bucket must survive.
-        outbox.ack_through(BUCKET_5MIN_SEC, i64::MAX).unwrap();
-
-        let pending = outbox.read_pending();
-        assert_eq!(pending, vec![hour]);
+        assert_eq!(buckets[0].claude_5h, Some(7));
+        assert_eq!(buckets[0].observed_at, "2026-05-27T04:01:10Z");
     }
 }
